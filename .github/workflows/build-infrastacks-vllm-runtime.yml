@@ -72,6 +72,7 @@ jobs:
             --cuda-version=${{ env.CUDA_VERSION }} \
             --show-result \
             --output-short-filename
+          perl -0pi -e 's#\$\{REGISTRY_GHCR\}/#ghcr.io/#g' ./container/rendered.Dockerfile
 
       - name: Build and push runtime
         shell: bash
