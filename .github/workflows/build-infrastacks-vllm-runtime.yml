@@ -20,18 +20,28 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BUILDER_NAME: infrastacks-vllm-${{ github.run_id }}-${{ github.run_attempt }}
   CUDA_VERSION: '12.9'
   IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4
 
 jobs:
   build:
-    runs-on: prod-default-v2
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
     steps:
+      # The rendered vLLM runtime image is large; hosted runners need the same
+      # cleanup we use for the downstream wrapper image.
+      - uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
       - name: Checkout repository
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955  # v4.3.0
         with:
@@ -51,14 +61,6 @@ jobs:
         run: |
           set -euo pipefail
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Initialize Dynamo Builder
-        uses: ./.github/actions/init-dynamo-builder
-        with:
-          builder_name: ${{ env.BUILDER_NAME }}
-          flavor: vllm
-          arch: linux/amd64
-          cuda_version: ${{ env.CUDA_VERSION }}
 
       - name: Generate Dockerfile
         shell: bash
@@ -89,9 +91,3 @@ jobs:
           extra_tags: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4-${{ github.sha }}
           extra_build_args: |
             DYNAMO_COMMIT_SHA=${{ github.sha }}
-
-      - name: Cleanup builder
-        if: always()
-        shell: bash
-        run: |
-          docker buildx rm "${{ env.BUILDER_NAME }}" || true
