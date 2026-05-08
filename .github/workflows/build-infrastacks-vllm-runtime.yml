@@ -74,20 +74,16 @@ jobs:
             --output-short-filename
 
       - name: Build and push runtime
-        uses: ./.github/actions/docker-remote-build
-        with:
-          image_tag: ${{ env.IMAGE_TAG }}
-          framework: vllm
-          target: runtime
-          platform: linux/amd64
-          cuda_version: ${{ env.CUDA_VERSION }}
-          aws_default_region: ${{ secrets.AWS_DEFAULT_REGION }}
-          sccache_s3_bucket: ${{ secrets.SCCACHE_S3_BUCKET }}
-          aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
-          aws_access_key_id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws_secret_access_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          push_image: 'true'
-          no_load: 'true'
-          extra_tags: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4-${{ github.sha }}
-          extra_build_args: |
-            DYNAMO_COMMIT_SHA=${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --progress=plain \
+            --platform linux/amd64 \
+            --tag "${IMAGE_TAG}" \
+            --tag "ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4-${{ github.sha }}" \
+            --build-arg REGISTRY_GHCR=ghcr.io \
+            --build-arg DYNAMO_COMMIT_SHA=${{ github.sha }} \
+            --push \
+            -f ./container/rendered.Dockerfile \
+            .
