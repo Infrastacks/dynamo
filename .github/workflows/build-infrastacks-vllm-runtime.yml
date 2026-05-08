@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build InfraStacks vLLM Runtime
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - 'container/**'
+      - 'pyproject.toml'
+      - '.github/actions/**'
+      - '.github/workflows/build-infrastacks-vllm-runtime.yml'
+
+concurrency:
+  group: build-infrastacks-vllm-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILDER_NAME: infrastacks-vllm-${{ github.run_id }}-${{ github.run_attempt }}
+  CUDA_VERSION: '12.9'
+  IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4
+
+jobs:
+  build:
+    runs-on: prod-builder-v3
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955  # v4.3.0
+        with:
+          lfs: true
+
+      - name: Docker Login
+        uses: ./.github/actions/docker-login
+        with:
+          aws_default_region: ${{ secrets.AWS_DEFAULT_REGION }}
+          aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
+          azure_acr_hostname: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          azure_acr_user: ${{ secrets.AZURE_ACR_USER }}
+          azure_acr_password: ${{ secrets.AZURE_ACR_PASSWORD }}
+
+      - name: GHCR Login
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Initialize Dynamo Builder
+        uses: ./.github/actions/init-dynamo-builder
+        with:
+          builder_name: ${{ env.BUILDER_NAME }}
+          flavor: vllm
+          arch: linux/amd64
+          cuda_version: ${{ env.CUDA_VERSION }}
+
+      - name: Generate Dockerfile
+        shell: bash
+        run: |
+          python ./container/render.py \
+            --target=runtime \
+            --framework=vllm \
+            --platform=linux/amd64 \
+            --cuda-version=${{ env.CUDA_VERSION }} \
+            --show-result \
+            --output-short-filename
+
+      - name: Build and push runtime
+        uses: ./.github/actions/docker-remote-build
+        with:
+          image_tag: ${{ env.IMAGE_TAG }}
+          framework: vllm
+          target: runtime
+          platform: linux/amd64
+          cuda_version: ${{ env.CUDA_VERSION }}
+          aws_default_region: ${{ secrets.AWS_DEFAULT_REGION }}
+          sccache_s3_bucket: ${{ secrets.SCCACHE_S3_BUCKET }}
+          aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws_access_key_id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws_secret_access_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          push_image: 'true'
+          no_load: 'true'
+          extra_tags: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4-${{ github.sha }}
+          extra_build_args: |
+            DYNAMO_COMMIT_SHA=${{ github.sha }}
+
+      - name: Cleanup builder
+        if: always()
+        shell: bash
+        run: |
+          docker buildx rm "${{ env.BUILDER_NAME }}" || true
