@@ -26,7 +26,7 @@ env:
 
 jobs:
   build:
-    runs-on: prod-builder-v3
+    runs-on: prod-default-v2
     timeout-minutes: 60
     permissions:
       contents: read
