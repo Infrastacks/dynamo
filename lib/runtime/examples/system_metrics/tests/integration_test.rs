@@ -4,21 +4,25 @@
 #![cfg(feature = "integration")]
 
 use dynamo_runtime::{
-    DistributedRuntime, Result, Runtime, config::environment_names::runtime::system as env_system,
-    pipeline::PushRouter, protocols::annotated::Annotated,
+    DistributedRuntime, Result, Runtime,
+    config::environment_names::runtime::system as env_system,
+    pipeline::{PushRouter, RouterMode},
+    protocols::annotated::Annotated,
 };
 use futures::StreamExt;
 use rand::Rng;
-use reqwest;
-use std::env;
 use system_metrics::{DEFAULT_COMPONENT, DEFAULT_ENDPOINT, DEFAULT_NAMESPACE, backend};
 use tokio::time::{Duration, sleep};
 
 #[tokio::test]
 async fn test_backend_with_metrics() -> Result<()> {
-    // Set environment variable for dynamic port allocation (0 = auto-assign)
-    env::set_var(env_system::DYN_SYSTEM_PORT, "0");
+    temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, Some("0"))], async {
+        test_backend_with_metrics_inner().await
+    })
+    .await
+}
 
+async fn test_backend_with_metrics_inner() -> Result<()> {
     // Generate a random endpoint name to avoid collisions
     let random_suffix = rand::rng().random_range(1000..9999);
     let test_endpoint = format!("{}{}", DEFAULT_ENDPOINT, random_suffix);
@@ -61,15 +65,18 @@ async fn test_backend_with_metrics() -> Result<()> {
 
     // Wait for backend instances to be available
     client.wait_for_instances().await?;
+    let instance_id = client.instance_ids()[0];
 
     // Create a router and send some requests to generate metrics
     let router =
-        PushRouter::<String, Annotated<String>>::from_client(client, Default::default()).await?;
+        PushRouter::<String, Annotated<String>>::from_client(client, RouterMode::Direct).await?;
 
     // Send a few test requests to generate metrics
     for i in 0..3 {
         let test_message = format!("test message {}", i);
-        let mut stream = router.random(test_message.clone().into()).await?;
+        let mut stream = router
+            .direct(test_message.clone().into(), instance_id)
+            .await?;
 
         // Process the response stream
         while let Some(resp) = stream.next().await {

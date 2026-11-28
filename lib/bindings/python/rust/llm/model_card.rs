@@ -3,6 +3,7 @@
 
 use super::*;
 use llm_rs::model_card::ModelDeploymentCard as RsModelDeploymentCard;
+use pyo3::exceptions::PyValueError;
 
 #[pyclass]
 #[derive(Clone)]
@@ -35,6 +36,17 @@ impl ModelDeploymentCard {
         self.inner.source_path()
     }
 
+    /// Resolved metadata directory (post-`download_config`).
+    fn local_dir(&self) -> PyResult<String> {
+        self.inner
+            .local_dir()
+            .into_os_string()
+            .into_string()
+            .map_err(|os| {
+                PyValueError::new_err(format!("MDC local_dir contains non-UTF-8 bytes: {os:?}"))
+            })
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -45,7 +57,7 @@ impl ModelDeploymentCard {
         }
     }
 
-    fn runtime_config(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn runtime_config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let rc = pythonize::pythonize(py, &self.inner.runtime_config).map_err(to_pyerr)?;
         Ok(rc.unbind())
     }

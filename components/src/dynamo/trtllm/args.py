@@ -8,9 +8,15 @@ import json
 import logging
 import os
 import sys
+import warnings
 from typing import Any, Dict, Optional, Sequence
 
 from dynamo.common.config_dump import register_encoder
+from dynamo.common.configuration.groups.router_args import (
+    WorkerRouterConfig,
+    parse_worker_router_config,
+    register_worker_router_help,
+)
 from dynamo.common.configuration.groups.runtime_args import (
     DynamoRuntimeArgGroup,
     DynamoRuntimeConfig,
@@ -20,31 +26,66 @@ from dynamo.trtllm.backend_args import DynamoTrtllmArgGroup, DynamoTrtllmConfig
 from dynamo.trtllm.constants import DisaggregationMode, Modality
 from dynamo.trtllm.dynamic_flags import parse_dynamic_flags
 
-DEFAULT_ENDPOINT_COMPONENT = "tensorrt_llm"
+
+def _warn_deprecated(message: str) -> None:
+    logging.warning(message)
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
+DEFAULT_ENDPOINT_COMPONENT = "backend"
 DEFAULT_PREFILL_COMPONENT = "prefill"
-DEFAULT_ENCODE_COMPONENT = "tensorrt_llm_encode"
+DEFAULT_ENCODE_COMPONENT = "encode"
 DEFAULT_DIFFUSION_COMPONENT = "diffusion"
 DEFAULT_ENDPOINT_NAME = "generate"
-VALID_TRTLLM_CONNECTORS = {"none", "kvbm"}
+VALID_TRTLLM_CONNECTORS = {"none"}
+
+
+def _forward_pass_metrics_enabled(config: DynamoRuntimeConfig) -> bool:
+    """Resolve the forward-pass metrics opt-in shared with vLLM and SGLang.
+
+    TRT-LLM publishes in-process, so the port in DYN_FORWARDPASS_METRIC_PORT
+    is unused; setting it still opts in, matching the other backends.
+    """
+    if os.environ.get("DYN_FORWARDPASS_METRIC_PORT"):
+        return True
+    return config.fpm_trace
 
 
 class Config(DynamoRuntimeConfig, DynamoTrtllmConfig):
     component: str
+    # Whether this worker publishes KV events. Distinct from the router-side
+    # `use_kv_events` on `router_advertisement`, which means the router
+    # subscribes to them -- the reason the two live on separate objects.
     use_kv_events: bool
+    # Whether this worker streams forward-pass metrics to the Planner. The
+    # cross-backend opt-in turns it on; `--publish-metrics` implies it, since
+    # that already pays for the iteration statistics both read.
+    publish_forward_pass_metrics: bool
+    # Routing this worker set advertises in its model card; None inherits the
+    # frontend's configuration.
+    router_advertisement: Optional[WorkerRouterConfig] = None
     connector: list[str]  # Redeclare for mypy (inherited from DynamoRuntimeConfig)
 
     def validate(self) -> None:
         DynamoRuntimeConfig.validate(self)
         DynamoTrtllmConfig.validate(self)
-        # Derive use_kv_events from publish_events_and_metrics
-        self.use_kv_events = self.publish_events_and_metrics
+        self.use_kv_events = self.publish_kv_events
+        self.publish_forward_pass_metrics = (
+            self.publish_metrics or _forward_pass_metrics_enabled(self)
+        )
 
-        # fix the connector as trtllm accepts only one connector and it should be in VALID_TRTLLM_CONNECTORS
-        # while the runtime args accepts a list of connectors
+        # Shared runtime defaults may select connectors used by other backends.
+        # Explicit KVBM configuration must fail rather than silently disabling it.
+        if self.connector and "kvbm" in self.connector:
+            raise ValueError(
+                "TRT-LLM KVBM integration has been removed. Remove --connector kvbm "
+                "or DYN_CONNECTOR=kvbm; use --connector none."
+            )
+
         if self.connector:
             if len(self.connector) > 1:
                 raise ValueError(
-                    "TRT-LLM supports at most one connector entry. Use `--connector none` or `--connector kvbm`."
+                    "TRT-LLM supports at most one connector entry. Use `--connector none`."
                 )
             elif self.connector[0] not in VALID_TRTLLM_CONNECTORS:
                 source = (
@@ -81,6 +122,37 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> Config:
     """
     cli_args = list(argv) if argv is not None else sys.argv[1:]
 
+    # The deprecated combined spelling maps to both independent controls.
+    expanded_cli_args = []
+    legacy_cli_seen = False
+    for arg in cli_args:
+        flag = arg.split("=", 1)[0]
+        if flag == "--publish-events-and-metrics":
+            legacy_cli_seen = True
+            expanded_cli_args.extend(["--publish-kv-events", "--publish-metrics"])
+        elif flag == "--no-publish-events-and-metrics":
+            legacy_cli_seen = True
+            expanded_cli_args.extend(["--no-publish-kv-events", "--no-publish-metrics"])
+        else:
+            expanded_cli_args.append(arg)
+    cli_args = expanded_cli_args
+
+    if legacy_cli_seen:
+        _warn_deprecated(
+            "--publish-events-and-metrics is deprecated; use both "
+            "--publish-kv-events and --publish-metrics. The old flag remains "
+            "an alias for both controls for one release."
+        )
+    if "DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS" in os.environ:
+        _warn_deprecated(
+            "DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS is deprecated; use "
+            "DYN_TRTLLM_PUBLISH_KV_EVENTS and DYN_TRTLLM_PUBLISH_METRICS. "
+            "The old env var remains an alias for both controls for one release."
+        )
+        legacy_value = os.environ["DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS"]
+        os.environ.setdefault("DYN_TRTLLM_PUBLISH_KV_EVENTS", legacy_value)
+        os.environ.setdefault("DYN_TRTLLM_PUBLISH_METRICS", legacy_value)
+
     parser = argparse.ArgumentParser(
         description="Dynamo TensorRT-LLM worker configuration\n\n"
         "Dynamic engine configuration can be passed via dotted flags:\n"
@@ -94,8 +166,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> Config:
     DynamoRuntimeArgGroup().add_arguments(parser)
     DynamoTrtllmArgGroup().add_arguments(parser)
 
+    # Router advertisement flags are parsed into their own config object rather
+    # than flattened onto Config: the router's --router-kv-events lands on
+    # `use_kv_events`, which Config already uses for "this worker publishes KV
+    # events". Registered here for --help only; parsed below.
+    register_worker_router_help(parser)
+
     parsed_args, remaining = parser.parse_known_args(cli_args)
     config = Config.from_cli_args(parsed_args)
+
+    # Consume the router flags before the dynamic --trtllm.* scan sees them.
+    config.router_advertisement, remaining = parse_worker_router_config(remaining)
 
     # Parse dynamic --trtllm.* flags from the remaining args
     dynamic_overrides = parse_dynamic_flags(remaining)
@@ -143,7 +224,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> Config:
 def _default_endpoint(
     namespace: str, modality: Modality, disaggregation_mode: DisaggregationMode
 ) -> str:
-    if modality == Modality.VIDEO_DIFFUSION:
+    if Modality.is_diffusion(modality):
         component_name = DEFAULT_DIFFUSION_COMPONENT
     elif disaggregation_mode == DisaggregationMode.ENCODE:
         component_name = DEFAULT_ENCODE_COMPONENT

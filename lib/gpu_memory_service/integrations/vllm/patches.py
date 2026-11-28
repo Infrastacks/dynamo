@@ -1,28 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM-specific patches for GPU Memory Service integration.
+"""vLLM monkey-patches applied at GMSWorker import.
 
-This module contains vLLM-specific patches that are applied when the GMSWorker
-module is imported:
-- MemorySnapshot.measure patch (adjusts free memory for read mode)
+Patches:
+  - MemorySnapshot.measure: adds GMS-committed bytes to free_memory in RO mode.
+  - request_memory: bypasses the free>=requested check during deferred-KV init.
+  - NixlBaseConnector KV registration: defers registration during the scratch
+    phase and stashes it for replay at wake.
 
-Note: The torch.cuda.empty_cache patch is in integrations/common/patches.py
+The torch.cuda.empty_cache patch lives in integrations/common/patches.py.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
 
-from gpu_memory_service import get_gms_client_memory_manager
-from gpu_memory_service.common.types import GrantedLockType
-from gpu_memory_service.integrations.vllm.utils import is_shadow_mode
+from gpu_memory_service.client.torch.allocator import (
+    get_gms_client_memory_manager,
+    is_scratch,
+)
+from gpu_memory_service.common.locks import GrantedLockType
+from gpu_memory_service.common.utils import is_scratch_kv_enabled
 
 logger = logging.getLogger(__name__)
 
 _memory_snapshot_patched = False
 _request_memory_patched = False
 _register_kv_caches_patched = False
+_NIXL_MODULE = "vllm.distributed.kv_transfer.kv_connector.v1.nixl"
 
 
 # =============================================================================
@@ -48,12 +55,12 @@ def patch_memory_snapshot() -> None:
     def patched_measure(self):
         original_measure(self)
 
-        manager = get_gms_client_memory_manager()
+        manager = get_gms_client_memory_manager("weights")
         assert manager is not None, "GMS client is not initialized"
 
         if manager.granted_lock_type == GrantedLockType.RO:
             allocations = manager.list_handles()
-            committed_bytes = sum(alloc.get("aligned_size", 0) for alloc in allocations)
+            committed_bytes = sum(alloc.aligned_size for alloc in allocations)
         else:
             # NOTE: by design, we want to assume we have the whole GPU when writing
             # weights for the first time, so we don't make an adjustment.
@@ -94,9 +101,19 @@ def patch_request_memory() -> None:
         logger.debug("[GMS Patch] vllm.v1.worker.utils not available")
         return
 
-    def patched_request_memory(init_snapshot, cache_config):
-        requested_memory = int(
-            init_snapshot.total_memory * cache_config.gpu_memory_utilization
+    # Mirrors vllm.v1.worker.utils.request_memory, which also subtracts
+    # externally held weights, minus the free-memory check. The XPU worker
+    # still calls it with two arguments.
+    def patched_request_memory(init_snapshot, cache_config, external_weight_memory=0):
+        # vLLM 0.33 (XPU and enterprise images) has no resolved value; remove once
+        # they ship 0.34.
+        utilization = getattr(
+            cache_config,
+            "resolved_gpu_memory_utilization",
+            cache_config.gpu_memory_utilization,
+        )
+        requested_memory = (
+            int(init_snapshot.total_memory * utilization) - external_weight_memory
         )
         logger.info(
             "[GMS Patch] Shadow mode: bypassing memory check "
@@ -112,31 +129,70 @@ def patch_request_memory() -> None:
 
 
 def patch_register_kv_caches() -> None:
-    """Skip NixlConnector.register_kv_caches when kv_caches is empty."""
+    """Defer NIXL KV registration while KV backing is scratch-aliased.
+
+    Registering NIXL MRs over scratch would pin a soon-stale page into the NIC;
+    sleep tears down scratch and wake remaps real backing at the same VAs.
+    Stash the normal dict or cross-layer tensor during the scratch phase and
+    let GMSWorker.wake_up replay it after remap.
+    """
     global _register_kv_caches_patched
 
     if _register_kv_caches_patched:
         return
 
+    # Keep this optional-backend import deferred. GMS is collected in images
+    # that do not install vLLM, and the connector is only required when this
+    # vLLM-specific patch is enabled.
     try:
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl_connector import (
-            NixlConnector,
-        )
-    except ImportError:
-        logger.debug("[GMS Patch] NixlConnector not available")
-        return
+        nixl_module = importlib.import_module(_NIXL_MODULE)
+    except ModuleNotFoundError as exc:
+        # Treat a missing vLLM package (or missing connector package) as an
+        # unavailable optional backend. Missing dependencies imported from an
+        # installed connector must remain visible.
+        missing_module = exc.name
+        if missing_module and (
+            missing_module == _NIXL_MODULE
+            or _NIXL_MODULE.startswith(f"{missing_module}.")
+        ):
+            logger.debug("[GMS Patch] NixlBaseConnector not available")
+            return
+        raise
 
-    original_register = NixlConnector.register_kv_caches
+    # vLLM 0.27 exports NixlConnector as an alias for NixlPullConnector while
+    # NixlPushConnector is its sibling. Patch their common base so both modes
+    # retain the scratch-registration safety gate.
+    nixl_base_connector = nixl_module.NixlBaseConnector
+    original_register = nixl_base_connector.register_kv_caches
+
+    def has_deferred_kv_backing() -> bool:
+        """Fail closed when scratch-KV state cannot be determined."""
+        try:
+            kv_mgr = get_gms_client_memory_manager("kv_cache")
+            return kv_mgr is not None and is_scratch(kv_mgr)
+        except (LookupError, AttributeError, RuntimeError) as exc:
+            logger.warning(
+                "[GMS Patch] Cannot determine deferred-KV state — "
+                "raising to avoid pinning a stale scratch MR: %s",
+                exc,
+                exc_info=True,
+            )
+            raise
 
     def patched_register_kv_caches(self, kv_caches):
-        if not kv_caches:
-            logger.info("[GMS Patch] Skipping KV cache registration (empty kv_caches)")
+        if has_deferred_kv_backing():
+            self._scratch_kv_pending = kv_caches
+            logger.info(
+                "[GMS Patch] Deferring NIXL KV cache registration "
+                "(stashed %d layers for wake replay)",
+                len(kv_caches),
+            )
             return
         return original_register(self, kv_caches)
 
-    NixlConnector.register_kv_caches = patched_register_kv_caches
+    nixl_base_connector.register_kv_caches = patched_register_kv_caches
     _register_kv_caches_patched = True
-    logger.info("[GMS Patch] Patched NixlConnector.register_kv_caches")
+    logger.info("[GMS Patch] Patched NixlBaseConnector KV registration")
 
 
 # =============================================================================
@@ -144,11 +200,14 @@ def patch_register_kv_caches() -> None:
 # =============================================================================
 
 
-def apply_shadow_mode_patches() -> None:
-    """Apply shadow mode monkey-patches. No-ops if not in shadow mode."""
-    if not is_shadow_mode():
+def apply_scratch_kv_patches() -> None:
+    """Apply scratch-KV monkey-patches. No-ops when scratch KV is disabled."""
+    if not is_scratch_kv_enabled():
         return
 
-    patch_request_memory()
+    # Resolve the optional connector before mutating the other scratch-specific
+    # vLLM entry points. A broken installed NIXL module must fail startup rather
+    # than leave a partially applied scratch configuration.
     patch_register_kv_caches()
-    logger.info("[GMS Patch] Shadow mode patches applied")
+    patch_request_memory()
+    logger.info("[GMS Patch] applied")

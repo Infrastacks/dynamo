@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+// Deprecated: Package namespace_scope implements the lease-based coordination mechanism for the
+// deprecated namespace-restricted operator mode. It will be removed in a future release.
 package namespace_scope
 
 import (
@@ -37,7 +39,8 @@ const (
 	LeaseName = "dynamo-operator-namespace-scope"
 )
 
-// LeaseManager manages the namespace scope marker lease
+// Deprecated: LeaseManager manages the namespace scope marker lease for the deprecated
+// namespace-restricted operator mode.
 type LeaseManager struct {
 	client          kubernetes.Interface
 	namespace       string
@@ -84,10 +87,9 @@ func NewLeaseManager(config *rest.Config, namespace string, operatorVersion stri
 	//          maxFailures = 3 - 1 = 2 → operator exits after 20s of failures
 	//          This leaves 10s buffer before lease expires at 30s
 	rawMaxFailures := int(leaseDuration / renewInterval)
-	maxFailures := rawMaxFailures - 1
-	if maxFailures < 1 {
-		maxFailures = 1 // Always allow at least 1 failure for transient issues
-	}
+	maxFailures := max(rawMaxFailures-1,
+		// Always allow at least 1 failure for transient issues
+		1)
 
 	return &LeaseManager{
 		client:          client,
@@ -170,14 +172,13 @@ func (lm *LeaseManager) createOrUpdateLease(ctx context.Context) error {
 	leaseDurationSeconds := int32(lm.leaseDuration.Seconds())
 
 	lease := &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      LeaseName,
-			Namespace: lm.namespace,
-		},
+		Name:      LeaseName,
+		Namespace: lm.namespace,
 		Spec: coordinationv1.LeaseSpec{
 			HolderIdentity:       &lm.holderIdentity,
 			LeaseDurationSeconds: &leaseDurationSeconds,
 			AcquireTime:          &now,
+			RenewTime:            &now,
 		},
 	}
 

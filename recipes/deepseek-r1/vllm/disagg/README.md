@@ -13,7 +13,7 @@ This recipe deploys DeepSeek-R1 using vLLM in a disaggregated prefill/decode set
 ### 0) Prerequisites: Install the platform
 
 Follow the Kubernetes deployment guide to install the Dynamo platform and prerequisites (CRDs/operator, etc.):
-- `docs/kubernetes/README.md`
+- `docs/fern/pages/kubernetes/getting-started/quickstart.mdx`
 
 Ensure you have a GPU-enabled cluster with sufficient capacity (32x H100/H200 "Hopper" across 4 nodes), and that the NVIDIA GPU Operator is healthy.
 
@@ -93,6 +93,6 @@ curl -sS http://localhost:8000/v1/chat/completions \
 - If your cluster/network requires specific interfaces, adjust environment variables (e.g., `NCCL_SOCKET_IFNAME`) in the manifest accordingly.
 - If your storage class differs, update `storageClassName` before applying the PVC.
 - **If you want to run multinode deployments, IBGDA (InfiniBand GPU Direct Async) must be enabled on your nodes.** To enable IBGDA, you can follow this configuration script: [configure_system_drivers.sh](https://github.com/vllm-project/vllm/blob/v0.11.2/tools/ep_kernels/configure_system_drivers.sh). The script configures NVIDIA driver parameters and requires a system reboot to take effect.
-- `VLLM_MOE_DP_CHUNK_SIZE` can be tuned further. The value 384 was chosen to be largest possible that still can be deployed on 16 H200s. This value should be greater than per rank concurrency.
+- The decode worker's `--max-num-batched-tokens` sets the DeepEP low-latency dispatch capacity per rank. The value 384 was chosen to be the largest that still can be deployed on 16 H200s. It must be greater than or equal to `--max-num-seqs`. Values above 511 also need `NVSHMEM_QP_DEPTH` of at least `2 × (value + 1)` and more GPU memory.
 
 

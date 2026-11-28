@@ -1,27 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engine-specific scheduling implementations.
+//! Dynamo-facing protocol for the shared AISimulate generalized engine.
+//!
+//! Engine scheduling, native KV accounting, preemption, and timing live in
+//! `aisim_core::engine`. This module retains only the asynchronous compatibility
+//! contract consumed by Dynamo's Live Mocker and handoff driver.
 
-mod kv_event_sink;
-#[path = "sglang/mod.rs"]
-pub mod sglang;
-pub mod vllm;
+mod metrics;
+mod protocol;
 
-use crate::common::protocols::{DirectRequest, KvEventPublishers, OutputSignal};
-use dynamo_kv_router::protocols::RouterEvent;
-pub(crate) use kv_event_sink::{
-    CapturedRouterEventBuffer, capture_deferred_kv_publish_sink, capture_router_event_sink,
-    publish_deferred_kv_events,
-};
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use crate::common::protocols::DirectRequest;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-pub(crate) use sglang::SglangCore;
-pub use sglang::SglangScheduler;
-pub(crate) use vllm::VllmCore;
-pub use vllm::{MockerMetrics, Scheduler};
+pub use crate::common::protocols::ForwardPassSnapshot;
+pub use metrics::MockerMetrics;
+pub use protocol::{
+    SchedulerCommand, SchedulerCommandEffects, SchedulerCommandResult, SchedulerLifecycleEvent,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct AdmissionEvent {
@@ -29,153 +26,56 @@ pub(crate) struct AdmissionEvent {
     pub(crate) reused_input_tokens: usize,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct EnginePassResult {
-    pub(crate) end_ms: f64,
-    pub(crate) completed_requests: usize,
-    pub(crate) output_signals: Vec<OutputSignal>,
-    pub(crate) admissions: Vec<AdmissionEvent>,
-    pub(crate) active_decode_blocks: u64,
-    /// Controls when replay/live schedulers should expose this pass's buffered
-    /// KV events to the real router or publisher sink.
-    pub(crate) router_event_visibility: RouterEventVisibility,
-    /// Router-visible KV events emitted during this pass.
-    pub(crate) kv_events: Vec<RouterEvent>,
+pub struct SchedulerCommandEnvelope {
+    pub command: SchedulerCommand,
+    pub reply: oneshot::Sender<anyhow::Result<SchedulerCommandEffects>>,
 }
 
+/// Visibility point retained by Dynamo's replay-artifact adapter. Native
+/// engine observations are captured at the generalized-engine boundary; this
+/// enum only selects the timestamp used when rendering legacy artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouterEventVisibility {
-    /// Expose buffered KV events when the pass starts, before the modeled sleep.
     PassStart,
-    /// Expose buffered KV events when the pass finishes, before output flush.
     PassEnd,
 }
 
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum EngineCore {
-    Vllm(VllmCore),
-    Sglang(SglangCore),
+pub struct SchedulerCancellationEnvelope {
+    pub request_id: Uuid,
+    pub discard_pending_output: bool,
+    pub reply: oneshot::Sender<anyhow::Result<SchedulerCommandEffects>>,
 }
 
-impl EngineCore {
-    pub(crate) fn receive(&mut self, request: DirectRequest) -> Uuid {
-        match self {
-            Self::Vllm(core) => core.receive(request),
-            Self::Sglang(core) => core.receive(request),
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            Self::Vllm(core) => core.is_empty(),
-            Self::Sglang(core) => core.is_empty(),
-        }
-    }
-
-    pub(crate) fn num_requests(&self) -> usize {
-        match self {
-            Self::Vllm(core) => core.num_requests(),
-            Self::Sglang(core) => core.num_requests(),
-        }
-    }
-
-    pub(crate) fn execute_pass(
-        &mut self,
-        collector: &mut crate::replay::TraceCollector,
-        now_ms: f64,
-    ) -> EnginePassResult {
-        match self {
-            Self::Vllm(core) => core.execute_pass(collector, now_ms),
-            Self::Sglang(core) => core.execute_pass(collector, now_ms),
-        }
-    }
-
-    pub(crate) fn execute_hidden_pass(&mut self, now_ms: f64) -> EnginePassResult {
-        match self {
-            Self::Vllm(core) => core.execute_hidden_pass(now_ms),
-            Self::Sglang(core) => core.execute_hidden_pass(now_ms),
+impl From<SchedulerCancellationEnvelope> for SchedulerCommandEnvelope {
+    fn from(cancellation: SchedulerCancellationEnvelope) -> Self {
+        Self {
+            command: SchedulerCommand::CancelRequest {
+                request_id: cancellation.request_id,
+            },
+            reply: cancellation.reply,
         }
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum EngineScheduler {
-    Vllm(Scheduler),
-    Sglang(SglangScheduler),
-}
-
-impl EngineScheduler {
-    pub(crate) fn new_with_admission(
-        args: crate::common::protocols::MockEngineArgs,
-        dp_rank: u32,
-        output_tx: Option<mpsc::UnboundedSender<OutputSignal>>,
-        kv_event_publishers: KvEventPublishers,
-        cancellation_token: Option<CancellationToken>,
-        admission_tx: Option<mpsc::UnboundedSender<AdmissionEvent>>,
-    ) -> Self {
-        match args.engine_type {
-            crate::common::protocols::EngineType::Vllm => {
-                Self::Vllm(Scheduler::new_with_admission(
-                    args,
-                    dp_rank,
-                    output_tx,
-                    kv_event_publishers,
-                    cancellation_token,
-                    admission_tx,
-                ))
-            }
-            crate::common::protocols::EngineType::Sglang => {
-                Self::Sglang(SglangScheduler::new_with_admission(
-                    args,
-                    dp_rank,
-                    output_tx,
-                    kv_event_publishers,
-                    cancellation_token,
-                    admission_tx,
-                ))
-            }
-        }
-    }
-}
-
-impl SchedulerHandle for EngineScheduler {
-    fn receive(&self, request: DirectRequest) {
-        match self {
-            Self::Vllm(scheduler) => scheduler.receive(request),
-            Self::Sglang(scheduler) => scheduler.receive(request),
-        }
-    }
-
-    fn request_sender(&self) -> mpsc::UnboundedSender<DirectRequest> {
-        match self {
-            Self::Vllm(scheduler) => scheduler.request_sender(),
-            Self::Sglang(scheduler) => scheduler.request_sender(),
-        }
-    }
-
-    fn metrics_receiver(&self) -> tokio::sync::watch::Receiver<MockerMetrics> {
-        match self {
-            Self::Vllm(scheduler) => scheduler.metrics_receiver(),
-            Self::Sglang(scheduler) => scheduler.metrics_receiver(),
-        }
-    }
-}
-
-/// Engine-agnostic scheduler interface.
-///
-/// Both vLLM and SGLang schedulers implement this trait so that the engine
-/// wrapper (`MockEngine`) can work with either backend through the same API.
+/// Engine-agnostic asynchronous scheduler interface retained for Dynamo.
 pub trait SchedulerHandle: Send + Sync {
     /// Send a request to the scheduler's waiting queue.
     fn receive(&self, request: DirectRequest);
 
-    /// Get a clone of the request sender channel for direct sending.
+    /// Get a clone of the compatibility request sender channel.
     fn request_sender(&self) -> mpsc::UnboundedSender<DirectRequest>;
 
-    /// Get a watch receiver for scheduler metrics (active decode blocks, etc.).
     fn metrics_receiver(&self) -> tokio::sync::watch::Receiver<MockerMetrics>;
+
+    fn command_sender(&self) -> mpsc::Sender<SchedulerCommandEnvelope>;
+
+    fn cancellation_sender(&self) -> mpsc::Sender<SchedulerCancellationEnvelope>;
+
+    fn take_lifecycle_receiver(&mut self) -> Option<mpsc::Receiver<SchedulerLifecycleEvent>>;
 }
 
-/// Shared test utilities for scheduler stress tests.
-#[cfg(test)]
-pub(crate) mod test_utils;
+pub(crate) fn handoff_channel_capacity(args: &crate::common::protocols::MockerConfig) -> usize {
+    args.effective_handoff_capacity()
+        .checked_mul(2)
+        .expect("mocker handoff channel capacity overflow")
+}

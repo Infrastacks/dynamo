@@ -1,296 +1,212 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 package checkpoint
 
 import (
 	"fmt"
+	"path"
+	"strings"
 
-	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
+	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
+	"k8s.io/apimachinery/pkg/types"
 )
 
-func ApplyCheckpointSourcePodMetadata(
-	labels map[string]string,
-	annotations map[string]string,
-	hash string,
-	location string,
-	storageType nvidiacomv1alpha1.DynamoCheckpointStorageType,
-) {
-	delete(labels, commonconsts.KubeLabelIsRestoreTarget)
-	delete(labels, commonconsts.KubeLabelCheckpointHash)
-	delete(annotations, commonconsts.KubeAnnotationCheckpointLocation)
-	delete(annotations, commonconsts.KubeAnnotationCheckpointStorageType)
+const restoreStartupFailureThreshold = 1800 // 30 minutes at 1s cadence.
 
-	labels[commonconsts.KubeLabelIsCheckpointSource] = commonconsts.KubeLabelValueTrue
-	if hash != "" {
-		labels[commonconsts.KubeLabelCheckpointHash] = hash
+// ApplyRestoreCandidateMetadata writes Dynamo's private admission handoff.
+// Automatic capture pins the immutable SnapshotJob before its PodSnapshot is
+// ready so capture completion does not change an Immediate workload template.
+// Explicit references pin the resolved PodSnapshot itself.
+func ApplyRestoreCandidateMetadata(annotations map[string]string, checkpointInfo *CheckpointInfo) error {
+	if annotations == nil {
+		return fmt.Errorf("checkpoint restore candidate annotations map is required")
 	}
-	if location != "" {
-		annotations[commonconsts.KubeAnnotationCheckpointLocation] = location
-	}
-	if storageType != "" {
-		annotations[commonconsts.KubeAnnotationCheckpointStorageType] = string(storageType)
-	}
-}
-
-func ApplyRestorePodMetadata(labels map[string]string, annotations map[string]string, checkpointInfo *CheckpointInfo) {
-	delete(labels, commonconsts.KubeLabelIsRestoreTarget)
-	delete(labels, commonconsts.KubeLabelCheckpointHash)
-	delete(annotations, commonconsts.KubeAnnotationCheckpointLocation)
-	delete(annotations, commonconsts.KubeAnnotationCheckpointStorageType)
-
-	if checkpointInfo == nil || !checkpointInfo.Enabled || !checkpointInfo.Ready {
-		return
-	}
-
-	labels[commonconsts.KubeLabelIsRestoreTarget] = commonconsts.KubeLabelValueTrue
-	if checkpointInfo.Hash != "" {
-		labels[commonconsts.KubeLabelCheckpointHash] = checkpointInfo.Hash
-	}
-	if checkpointInfo.Location != "" {
-		annotations[commonconsts.KubeAnnotationCheckpointLocation] = checkpointInfo.Location
-	}
-	if checkpointInfo.StorageType != "" {
-		annotations[commonconsts.KubeAnnotationCheckpointStorageType] = string(checkpointInfo.StorageType)
-	}
-}
-
-func InjectCheckpointVolume(podSpec *corev1.PodSpec, pvcName string) {
-	for _, volume := range podSpec.Volumes {
-		if volume.Name == commonconsts.CheckpointVolumeName {
-			return
-		}
-	}
-
-	podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
-		Name: commonconsts.CheckpointVolumeName,
-		VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: pvcName,
-				ReadOnly:  false,
-			},
-		},
-	})
-}
-
-func InjectCheckpointVolumeMount(container *corev1.Container, basePath string) {
-	for _, mount := range container.VolumeMounts {
-		if mount.Name == commonconsts.CheckpointVolumeName {
-			return
-		}
-	}
-
-	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-		Name:      commonconsts.CheckpointVolumeName,
-		MountPath: basePath,
-		ReadOnly:  false,
-	})
-}
-
-func InjectPodInfoVolume(podSpec *corev1.PodSpec) {
-	for _, volume := range podSpec.Volumes {
-		if volume.Name == commonconsts.PodInfoVolumeName {
-			return
-		}
-	}
-
-	podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
-		Name: commonconsts.PodInfoVolumeName,
-		VolumeSource: corev1.VolumeSource{
-			DownwardAPI: &corev1.DownwardAPIVolumeSource{
-				Items: []corev1.DownwardAPIVolumeFile{
-					{
-						Path: "pod_name",
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: commonconsts.PodInfoFieldPodName,
-						},
-					},
-					{
-						Path: "pod_uid",
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: commonconsts.PodInfoFieldPodUID,
-						},
-					},
-					{
-						Path: "pod_namespace",
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: commonconsts.PodInfoFieldPodNamespace,
-						},
-					},
-					{
-						Path: commonconsts.PodInfoFileDynNamespace,
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['" + commonconsts.KubeLabelDynamoNamespace + "']",
-						},
-					},
-					{
-						Path: commonconsts.PodInfoFileDynNamespaceWorkerSuffix,
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['" + commonconsts.KubeLabelDynamoWorkerHash + "']",
-						},
-					},
-					{
-						Path: commonconsts.PodInfoFileDynComponent,
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['" + commonconsts.KubeLabelDynamoComponentType + "']",
-						},
-					},
-					{
-						Path: commonconsts.PodInfoFileDynParentDGDName,
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: "metadata.labels['" + commonconsts.KubeLabelDynamoGraphDeploymentName + "']",
-						},
-					},
-					{
-						Path: commonconsts.PodInfoFileDynParentDGDNamespace,
-						FieldRef: &corev1.ObjectFieldSelector{
-							FieldPath: commonconsts.PodInfoFieldPodNamespace,
-						},
-					},
-				},
-			},
-		},
-	})
-}
-
-func InjectPodInfoVolumeMount(container *corev1.Container) {
-	for _, mount := range container.VolumeMounts {
-		if mount.Name == commonconsts.PodInfoVolumeName {
-			return
-		}
-	}
-
-	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-		Name:      commonconsts.PodInfoVolumeName,
-		MountPath: commonconsts.PodInfoMountPath,
-		ReadOnly:  true,
-	})
-}
-
-func InjectCheckpointIntoPodSpec(
-	podSpec *corev1.PodSpec,
-	checkpointInfo *CheckpointInfo,
-	checkpointConfig *configv1alpha1.CheckpointConfiguration,
-) error {
+	RemoveRestoreCandidateMetadata(annotations)
 	if checkpointInfo == nil || !checkpointInfo.Enabled {
 		return nil
 	}
 
-	info := checkpointInfo
-	if info.Hash == "" {
-		if info.Identity == nil {
-			return fmt.Errorf("checkpoint enabled but identity is nil and hash is not set")
+	targets := checkpointInfo.RestoreTargetContainers
+	if len(targets) == 0 {
+		targets = []string{commonconsts.MainContainerName}
+	}
+	startupPolicy := checkpointInfo.StartupPolicy
+	if startupPolicy == "" {
+		startupPolicy = nvidiacomv1alpha1.CheckpointStartupPolicyImmediate
+	}
+	if checkpointInfo.SnapshotCompatibilityHash != "" {
+		// Keep the expected identity on pending explicit references so the DCD
+		// renderer can repeat resolution without relying on the rollout hash.
+		annotations[commonconsts.SnapshotCandidateCompatibilityHashAnnotation] = checkpointInfo.SnapshotCompatibilityHash
+	}
+
+	if checkpointInfo.AutomaticSnapshotJob != nil {
+		if !checkpointInfo.AutomaticCapture {
+			return fmt.Errorf("SnapshotJob restore candidate requires automatic capture")
 		}
-
-		hash, err := ComputeIdentityHash(*info.Identity)
-		if err != nil {
-			return fmt.Errorf("failed to compute identity hash: %w", err)
+		if strings.TrimSpace(checkpointInfo.AutomaticSnapshotJob.Name) == "" || checkpointInfo.AutomaticSnapshotJob.UID == "" {
+			return fmt.Errorf("SnapshotJob restore candidate requires a name and UID")
 		}
-		info.Hash = hash
-	}
-
-	var mainContainer *corev1.Container
-	for i := range podSpec.Containers {
-		if podSpec.Containers[i].Name == commonconsts.MainContainerName {
-			mainContainer = &podSpec.Containers[i]
-			break
+		if checkpointInfo.SnapshotCompatibilityHash == "" {
+			return fmt.Errorf("SnapshotJob restore candidate requires a compatibility hash")
 		}
+		annotations[commonconsts.CheckpointRestoreCandidateAnnotation] = commonconsts.KubeLabelValueTrue
+		annotations[commonconsts.CheckpointNameAnnotation] = checkpointInfo.AutomaticSnapshotJob.Name
+		annotations[commonconsts.RestoreCandidateSourceKindAnnotation] = commonconsts.RestoreCandidateSourceSnapshotJob
+		annotations[commonconsts.SnapshotJobCandidateUIDAnnotation] = string(checkpointInfo.AutomaticSnapshotJob.UID)
+		annotations[commonconsts.RestoreCandidateTargetContainersAnnotation] = strings.Join(targets, ",")
+		annotations[commonconsts.CheckpointStartupPolicyAnnotation] = string(startupPolicy)
+		return nil
 	}
-	if mainContainer == nil && len(podSpec.Containers) > 0 {
-		mainContainer = &podSpec.Containers[0]
+	if checkpointInfo.AutomaticCapture {
+		return nil
 	}
-	if mainContainer == nil {
-		return fmt.Errorf("no container found to inject checkpoint config")
+	if !checkpointInfo.Exists || !checkpointInfo.Ready || checkpointInfo.CheckpointName == "" {
+		return nil
 	}
-
-	if info.Ready {
-		mainContainer.Command = []string{"sleep", "infinity"}
-		mainContainer.Args = nil
+	if checkpointInfo.NativeSnapshot == nil {
+		return fmt.Errorf("restore candidate requires a resolved PodSnapshot")
 	}
-
-	if podSpec.SecurityContext == nil {
-		podSpec.SecurityContext = &corev1.PodSecurityContext{}
-	}
-	podSpec.SecurityContext.SeccompProfile = &corev1.SeccompProfile{
-		Type:             corev1.SeccompProfileTypeLocalhost,
-		LocalhostProfile: ptr.To(commonconsts.SeccompProfilePath),
-	}
-
-	storageType := configv1alpha1.CheckpointStorageTypePVC
-	var storageConfig *configv1alpha1.CheckpointStorageConfiguration
-	if checkpointConfig != nil {
-		storageConfig = &checkpointConfig.Storage
-		if storageConfig.Type != "" {
-			storageType = storageConfig.Type
-		}
-	}
-	if err := injectCheckpointStorage(podSpec, mainContainer, info, storageType, storageConfig); err != nil {
-		return err
+	if checkpointInfo.SnapshotCompatibilityHash == "" {
+		return fmt.Errorf("PodSnapshot restore candidate requires a compatibility hash")
 	}
 
-	InjectPodInfoVolume(podSpec)
-	InjectPodInfoVolumeMount(mainContainer)
+	annotations[commonconsts.CheckpointRestoreCandidateAnnotation] = commonconsts.KubeLabelValueTrue
+	annotations[commonconsts.CheckpointNameAnnotation] = checkpointInfo.CheckpointName
+	annotations[commonconsts.RestoreCandidateSourceKindAnnotation] = commonconsts.RestoreCandidateSourcePodSnapshot
+	annotations[commonconsts.SnapshotCandidateUIDAnnotation] = string(checkpointInfo.NativeSnapshot.UID)
+	annotations[commonconsts.SnapshotCandidateContentAnnotation] = checkpointInfo.NativeSnapshot.BoundContentName
+	annotations[commonconsts.SnapshotCandidateGMSModeAnnotation] = checkpointInfo.NativeSnapshot.GMSMode
+	annotations[commonconsts.SnapshotCandidateVersionAnnotation] = checkpointInfo.NativeSnapshot.CompatibilityVersion
+	annotations[commonconsts.RestoreCandidateTargetContainersAnnotation] = strings.Join(targets, ",")
+	annotations[commonconsts.CheckpointStartupPolicyAnnotation] = string(startupPolicy)
 	return nil
 }
 
-func injectCheckpointStorage(
-	podSpec *corev1.PodSpec,
-	mainContainer *corev1.Container,
-	info *CheckpointInfo,
-	storageType string,
-	storageConfig *configv1alpha1.CheckpointStorageConfiguration,
-) error {
-	if info.StorageType == "" {
-		info.StorageType = nvidiacomv1alpha1.DynamoCheckpointStorageType(storageType)
+// RemoveRestoreCandidateMetadata deletes Dynamo's private restore-candidate
+// handoff annotations and leaves the standalone Snapshot annotations untouched.
+func RemoveRestoreCandidateMetadata(annotations map[string]string) {
+	delete(annotations, commonconsts.CheckpointRestoreCandidateAnnotation)
+	delete(annotations, commonconsts.CheckpointNameAnnotation)
+	delete(annotations, commonconsts.RestoreCandidateSourceKindAnnotation)
+	delete(annotations, commonconsts.SnapshotJobCandidateUIDAnnotation)
+	delete(annotations, commonconsts.CheckpointStartupPolicyAnnotation)
+	delete(annotations, commonconsts.SnapshotCandidateUIDAnnotation)
+	delete(annotations, commonconsts.SnapshotCandidateContentAnnotation)
+	delete(annotations, commonconsts.SnapshotCandidateGMSModeAnnotation)
+	delete(annotations, commonconsts.SnapshotCandidateVersionAnnotation)
+	delete(annotations, commonconsts.SnapshotCandidateCompatibilityHashAnnotation)
+	delete(annotations, commonconsts.RestoreCandidateTargetContainersAnnotation)
+}
+
+// AutomaticSnapshotJobReferenceFromAnnotations reads a renderer-owned
+// automatic candidate. Callers must independently establish that the
+// containing DCD is controlled by a DGD before trusting the private handoff.
+func AutomaticSnapshotJobReferenceFromAnnotations(annotations map[string]string) (*SnapshotJobReference, bool, error) {
+	if annotations[commonconsts.RestoreCandidateSourceKindAnnotation] != commonconsts.RestoreCandidateSourceSnapshotJob {
+		return nil, false, nil
+	}
+	name := strings.TrimSpace(annotations[commonconsts.CheckpointNameAnnotation])
+	uid := types.UID(strings.TrimSpace(annotations[commonconsts.SnapshotJobCandidateUIDAnnotation]))
+	if name == "" || uid == "" {
+		return nil, true, fmt.Errorf("SnapshotJob restore candidate requires a name and UID")
+	}
+	return &SnapshotJobReference{Name: name, UID: uid}, true, nil
+}
+
+// RestoreCandidateTargetContainers reads Dynamo's candidate-only restore destinations.
+func RestoreCandidateTargetContainers(annotations map[string]string) ([]string, error) {
+	raw, ok := annotations[commonconsts.RestoreCandidateTargetContainersAnnotation]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("missing required %s annotation", commonconsts.RestoreCandidateTargetContainersAnnotation)
 	}
 
-	switch storageType {
-	case configv1alpha1.CheckpointStorageTypeS3:
-		if storageConfig == nil || storageConfig.S3.URI == "" {
-			return fmt.Errorf("S3 storage type selected but no S3 URI configured (set checkpoint.storage.s3.uri)")
+	// Normalize the comma-separated list while rejecting ambiguous destinations.
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	targets := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("empty container name in %s=%q", commonconsts.RestoreCandidateTargetContainersAnnotation, raw)
 		}
-		if info.Location == "" {
-			info.Location = fmt.Sprintf("%s/%s.tar", storageConfig.S3.URI, info.Hash)
+		if _, duplicate := seen[name]; duplicate {
+			return nil, fmt.Errorf("duplicate container name %q in %s=%q", name, commonconsts.RestoreCandidateTargetContainersAnnotation, raw)
 		}
-		return nil
-	case configv1alpha1.CheckpointStorageTypeOCI:
-		if storageConfig == nil || storageConfig.OCI.URI == "" {
-			return fmt.Errorf("OCI storage type selected but no OCI URI configured (set checkpoint.storage.oci.uri)")
+		seen[name] = struct{}{}
+		targets = append(targets, name)
+	}
+	return targets, nil
+}
+
+// EnsureRestoreStartupProbe installs a StartupProbe that gates Ready until
+// CRIU restore completes. It prefers the workload's existing Startup/Liveness/
+// Readiness probe (deep-copied with tightened cadence and infinite retries),
+// and falls back to a sentinel-file exec probe when none is defined.
+func EnsureRestoreStartupProbe(container *corev1.Container) {
+	startup := container.StartupProbe
+	if startup == nil {
+		startup = container.LivenessProbe
+		if startup == nil {
+			startup = container.ReadinessProbe
 		}
-		if info.Location == "" {
-			info.Location = fmt.Sprintf("%s:%s", storageConfig.OCI.URI, info.Hash)
+	}
+	if startup == nil {
+		container.StartupProbe = &corev1.Probe{
+			Exec: &corev1.ExecAction{
+				Command: []string{"cat", path.Join(podcontract.SnapshotControlMountPath, podcontract.RestoreCompleteFile)},
+			},
+			TimeoutSeconds:   1,
+			PeriodSeconds:    1,
+			FailureThreshold: restoreStartupFailureThreshold,
+			SuccessThreshold: 1,
 		}
-		return nil
-	default:
-		if storageConfig == nil || storageConfig.PVC.PVCName == "" {
-			return fmt.Errorf("PVC storage type selected but no PVC name configured (set checkpoint.storage.pvc.pvcName)")
+		return
+	}
+
+	startup = startup.DeepCopy()
+	startup.InitialDelaySeconds = 0
+	startup.PeriodSeconds = 1
+	startup.FailureThreshold = restoreStartupFailureThreshold
+	startup.SuccessThreshold = 1
+	container.StartupProbe = startup
+}
+
+// EnsureIntraPodGPUMemoryService wires the in-pod GMS server sidecar and
+// socket clients for SnapshotJob capture pod specs. useV1 selects the V1
+// protocol for the server and every client.
+func EnsureIntraPodGPUMemoryService(
+	podSpec *corev1.PodSpec,
+	targetContainers []*corev1.Container,
+	extraClientContainerNames []string,
+	useV1 bool,
+) {
+	if len(targetContainers) == 0 {
+		return
+	}
+	gms.EnsureServerSidecar(podSpec, targetContainers[0], useV1)
+	for _, container := range targetContainers {
+		gms.EnsureClient(podSpec, container)
+		if useV1 {
+			gms.EnableV1(container)
 		}
-		if storageConfig.PVC.BasePath == "" {
-			return fmt.Errorf("PVC storage type selected but no PVC base path configured (set checkpoint.storage.pvc.basePath)")
+	}
+	for _, name := range extraClientContainerNames {
+		for i := range podSpec.Containers {
+			if podSpec.Containers[i].Name == name {
+				gms.EnsureClient(podSpec, &podSpec.Containers[i])
+				if useV1 {
+					gms.EnableV1(&podSpec.Containers[i])
+				}
+				break
+			}
 		}
-		if info.Location == "" {
-			info.Location = fmt.Sprintf("%s/%s", storageConfig.PVC.BasePath, info.Hash)
-		}
-		InjectCheckpointVolume(podSpec, storageConfig.PVC.PVCName)
-		InjectCheckpointVolumeMount(mainContainer, storageConfig.PVC.BasePath)
-		return nil
 	}
 }

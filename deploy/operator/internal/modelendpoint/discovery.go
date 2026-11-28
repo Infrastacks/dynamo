@@ -23,7 +23,6 @@ import (
 	"strconv"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -37,6 +36,7 @@ import (
 func ExtractCandidates(endpointSlices *discoveryv1.EndpointSliceList, port int32) ([]Candidate, map[string]bool) {
 	var candidates []Candidate
 	serviceNames := make(map[string]bool)
+	candidateIndexes := make(map[string]int)
 
 	for _, slice := range endpointSlices.Items {
 		serviceName := slice.Labels[discoveryv1.LabelServiceName]
@@ -54,13 +54,27 @@ func ExtractCandidates(endpointSlices *discoveryv1.EndpointSliceList, port int32
 				continue
 			}
 			podName := ep.TargetRef.Name
+			candidateKey := string(ep.TargetRef.UID)
+			if candidateKey == "" {
+				candidateKey = podName
+			}
+			if index, exists := candidateIndexes[candidateKey]; exists {
+				candidate := &candidates[index]
+				if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
+					candidate.KubernetesReady = true
+				}
+				continue
+			}
 
 			for _, addr := range ep.Addresses {
 				address := "http://" + net.JoinHostPort(addr, strconv.Itoa(int(port)))
+				candidateIndexes[candidateKey] = len(candidates)
 				candidates = append(candidates, Candidate{
-					Address: address,
-					PodName: podName,
+					Address:         address,
+					PodName:         podName,
+					KubernetesReady: ep.Conditions.Ready != nil && *ep.Conditions.Ready,
 				})
+				break
 			}
 		}
 	}
@@ -92,10 +106,8 @@ func FindModelsForBaseModel(
 	requests := make([]reconcile.Request, 0, len(models.Items))
 	for _, model := range models.Items {
 		requests = append(requests, reconcile.Request{
-			NamespacedName: types.NamespacedName{
-				Name:      model.Name,
-				Namespace: model.Namespace,
-			},
+			Name:      model.Name,
+			Namespace: model.Namespace,
 		})
 	}
 

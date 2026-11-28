@@ -24,7 +24,7 @@ RUN_PREFIX=
 # dependencies are specified in the /container/deps folder and
 # installed within framework specific sections of the Dockerfile.
 
-declare -A FRAMEWORKS=(["VLLM"]=1 ["TRTLLM"]=2 ["NONE"]=3 ["SGLANG"]=4)
+declare -A FRAMEWORKS=(["VLLM"]=1 ["TRTLLM"]=2 ["NONE"]=3 ["SGLANG"]=4 ["TRITON"]=5)
 
 DEFAULT_FRAMEWORK=VLLM
 
@@ -48,6 +48,8 @@ WORKDIR=/workspace
 NETWORK=host
 USER=
 GROUP_ADD_STRING=
+DEVICE=cuda
+DEVICE_FLAGS=
 
 get_options() {
     while :; do
@@ -112,6 +114,17 @@ get_options() {
             else
                 missing_requirement "$1"
             fi
+            ;;
+        --device)
+            if [ "$2" ]; then
+                DEVICE=$2
+                shift
+            else
+                missing_requirement "$1"
+            fi
+            ;;
+        --device=*)
+            DEVICE="${1#--device=}"
             ;;
         --runtime)
             if [ "$2" ]; then
@@ -282,7 +295,7 @@ get_options() {
 
     if [ -n "$HF_HOME" ]; then
         mkdir -p "$HF_HOME"
-        if [[ ${USER} == "root" ]] || [[ ${USER} == "0" ]]; then
+        if [[ ${USER%%:*} == "root" ]] || [[ ${USER%%:*} == "0" ]]; then
             HF_HOME_TARGET="/root/.cache/huggingface"
         else
             HF_HOME_TARGET="/home/dynamo/.cache/huggingface"
@@ -317,7 +330,7 @@ get_options() {
     if [ -n "$USE_NIXL_GDS" ]; then
         VOLUME_MOUNTS+=" -v /run/udev:/run/udev:ro "
         NIXL_GDS_CAPS="--cap-add=IPC_LOCK"
-        # NOTE(jthomson04): In the KVBM disk pools, we currently allocate our files in /tmp.
+        # NOTE(jthomson04): Disk-backed NIXL storage currently allocates its files in /tmp.
         # For some arcane reason, GDS requires that /tmp be mounted.
         # This is already handled for us if we set --mount-workspace
         # If we aren't mounting our workspace but need GDS, we need to mount /tmp.
@@ -330,6 +343,27 @@ get_options() {
     if [[ "$GPUS" == "none" || "$GPUS" == "NONE" ]]; then
             RUNTIME=""
     fi
+
+    # --device selects accelerator backend. cuda (default) keeps existing behaviour.
+    # xpu wires Intel GPU access (/dev/dri + host render group) and disables the NVIDIA runtime.
+    DEVICE_FLAGS=""
+    case "${DEVICE,,}" in
+        cuda|"")
+            ;;
+        xpu)
+            GPUS="none"
+            GPU_STRING=""
+            RUNTIME=""
+            DEVICE_FLAGS="--device /dev/dri"
+            RENDER_GID="$(getent group render 2>/dev/null | awk -F: '{print $3}')"
+            if [ -n "${RENDER_GID}" ]; then
+                DEVICE_FLAGS+=" --group-add ${RENDER_GID}"
+            fi
+            ;;
+        *)
+            error 'ERROR: Unknown --device value (expected cuda|xpu): ' "$DEVICE"
+            ;;
+    esac
 
     if [[ ${USER} == "" ]]; then
         USER_STRING=""
@@ -361,6 +395,7 @@ show_help() {
     echo "  [--dry-run print docker commands without running]"
     echo "  [--hf-home|--hf-cache directory to volume mount as the hf home, default is NONE unless mounting workspace]"
     echo "  [--gpus gpus to enable, default is 'all', 'none' disables gpu support]"
+    echo "  [--device accelerator backend: 'cuda' (default) or 'xpu' (Intel GPU via /dev/dri + render group)]"
     echo "  [--use-nixl-gds add volume mounts and capabilities needed for NVIDIA GPUDirect Storage]"
     echo "  [--network network mode for container, default is 'host']"
     echo "           Options: 'host' (default), 'bridge', 'none', 'container:name'"
@@ -398,6 +433,7 @@ fi
 
 ${RUN_PREFIX} docker run \
     ${GPU_STRING} \
+    ${DEVICE_FLAGS} \
     ${INTERACTIVE} \
     ${RM_STRING} \
     --network "$NETWORK" \

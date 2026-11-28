@@ -7,12 +7,23 @@ vLLM-specific health check configuration.
 This module defines the default health check payload for vLLM backends.
 """
 
+import base64
+import io
 import logging
-from typing import TYPE_CHECKING, Optional
+import wave
+from typing import TYPE_CHECKING, Any, Optional
 
-from dynamo.health_check import HealthCheckPayload
+from dynamo.health_check import HEALTH_CHECK_KEY, HealthCheckPayload
 
 logger = logging.getLogger(__name__)
+
+
+def _layer_probe_marker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Layer HEALTH_CHECK_KEY onto a payload dict (reserved for future use)."""
+    payload = dict(payload)
+    payload[HEALTH_CHECK_KEY] = True
+    return payload
+
 
 if TYPE_CHECKING:
     from vllm.v1.engine.async_llm import AsyncLLM
@@ -50,12 +61,26 @@ def _get_bos_token_id_from_engine(engine_client) -> int:
     return 1
 
 
+def _sampling_mask_enabled(engine_client) -> bool:
+    vllm_config = getattr(engine_client, "vllm_config", None)
+    model_config = getattr(vllm_config, "model_config", None)
+    return getattr(model_config, "return_sampling_mask", False) is True
+
+
 def _make_default_payload(
     engine_client: Optional["AsyncLLM"], use_text_input: bool
 ) -> dict:
-    sampling_options = {
-        "temperature": 0.0,
-    }
+    sampling_options: dict[str, Any]
+    if _sampling_mask_enabled(engine_client):
+        # vLLM rejects mask-mode requests unless temperature > 0 and top_k > 0,
+        # so a greedy canary fails every probe; the sampled token is never read.
+        sampling_options = {"temperature": 1.0, "top_k": 8}
+        logger.info(
+            "return_sampling_mask is enabled; health check uses sampled "
+            "decoding (temperature=1.0, top_k=8)"
+        )
+    else:
+        sampling_options = {"temperature": 0.0}
 
     stop_conditions = {
         "max_tokens": 1,
@@ -101,6 +126,76 @@ class VllmHealthCheckPayload(HealthCheckPayload):
         self.default_payload = _make_default_payload(engine_client, use_text_input)
         super().__init__()
 
+    def to_dict(self) -> dict[str, Any]:
+        return _layer_probe_marker(super().to_dict())
+
+
+class VllmEmbeddingHealthCheckPayload(HealthCheckPayload):
+    """
+    vLLM-specific health check payload for pooling/embedding workers.
+
+    Embedding workers run an ``AsyncLLM`` in pooling mode and serve the
+    ``EmbeddingWorkerHandler.generate`` entry point, which expects the
+    OpenAI ``/v1/embeddings`` request shape -- ``{model, input}`` -- not
+    the token-id/sampling-options shape the chat health check uses.
+    Sending the chat payload through the embedding handler raises
+    "missing required 'input' field" and the canary stays unhealthy
+    forever, so the runtime's ``/health`` never flips to 200 and any
+    caller that waits on it (``health_check_workers=True`` in the test
+    harness, K8s readiness probes, etc.) races against worker startup.
+
+    The probe runs a real pooling forward pass with a short input, so
+    "healthy" actually means "the engine produced an embedding," not
+    just "the process is up." Cost is one small batch every probe
+    cycle.
+    """
+
+    def __init__(self, model_name: Optional[str] = None):
+        """
+        Args:
+            model_name: served model name to put on ``request["model"]``.
+                Optional -- ``EmbeddingWorkerHandler.generate`` falls
+                back to ``config.served_model_name`` when the field is
+                absent. Passing it keeps the probe self-describing in
+                worker logs; omit when the caller doesn't have a
+                specific name to advertise.
+        """
+        self.default_payload: dict[str, Any] = {"input": "probe"}
+        if model_name is not None:
+            self.default_payload["model"] = model_name
+        super().__init__()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _layer_probe_marker(super().to_dict())
+
+
+def _silent_wav_b64() -> str:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16_000)
+        wav.writeframes(b"\x00" * 3_200)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+class VllmTranscriptionHealthCheckPayload(HealthCheckPayload):
+    """Real, short ASR probe matching TranscriptionWorkerHandler input."""
+
+    def __init__(self, model_name: Optional[str] = None):
+        self.default_payload: dict[str, Any] = {
+            "audio_b64": _silent_wav_b64(),
+            "filename": "health-check.wav",
+            "language": "en",
+            "response_format": "json",
+        }
+        if model_name is not None:
+            self.default_payload["model"] = model_name
+        super().__init__()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _layer_probe_marker(super().to_dict())
+
 
 class VllmPrefillHealthCheckPayload(HealthCheckPayload):
     """
@@ -119,6 +214,9 @@ class VllmPrefillHealthCheckPayload(HealthCheckPayload):
         """
         self.default_payload = _make_default_payload(engine_client, use_text_input)
         super().__init__()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _layer_probe_marker(super().to_dict())
 
 
 async def get_bos_token_from_omni(async_omni: "AsyncOmni") -> int:
@@ -180,6 +278,9 @@ class VllmOmniHealthCheckPayload(HealthCheckPayload):
             },
         }
         super().__init__()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _layer_probe_marker(super().to_dict())
 
     @classmethod
     async def create(cls, async_omni: "AsyncOmni") -> "VllmOmniHealthCheckPayload":

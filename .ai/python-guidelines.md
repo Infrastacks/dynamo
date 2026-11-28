@@ -121,7 +121,7 @@ except json.JSONDecodeError:
 try:
     result = something()
 except Exception as e:
-    logger.error(f"Failed: {e}")
+    logger.error("Failed: %s", e)
     raise
 ```
 
@@ -271,6 +271,29 @@ for line in lines:
 result = "\n".join(lines)
 ```
 
+### Use lazy formatting for log messages
+
+**Always flag** f-strings and other eagerly formatted strings passed to Python
+logging calls (`logging.*` or `logger.*`). Formatting the message before the
+logging call runs wastes CPU and can serialize large request payloads even when
+the log level is disabled. Pass a static format string and arguments separately
+so the logging framework performs interpolation only when it emits the message.
+
+```python
+# BAD -- request is serialized even when debug logging is disabled; flag this
+logger.debug(f"Request: {request}")
+logging.info("Worker %s started" % worker_id)
+logger.warning("Retrying {}".format(request_id))
+
+# GOOD -- logging interpolates only when the message is emitted
+logger.debug("Request: %s", request)
+logging.info("Worker %s started", worker_id)
+logger.warning("Retrying %s", request_id)
+```
+
+If constructing a log argument is itself expensive, guard that work with the
+appropriate `logger.isEnabledFor(...)` check or log a compact summary instead.
+
 ### Late-binding closures in loops
 
 **Always flag** lambdas or inner functions created inside a loop that reference the
@@ -333,7 +356,7 @@ ruff format <touched_paths>
 ruff check --fix <touched_paths>
 ```
 
-Or use pre-commit (runs isort, black, flake8, ruff, and more):
+Or use pre-commit (runs isort, black, ruff, and more):
 
 ```bash
 pre-commit run --files <touched_files>
@@ -346,7 +369,6 @@ The repo's `.pre-commit-config.yaml` runs these Python hooks:
 
 - **isort** -- import sorting (`profile = "black"`, configured in `pyproject.toml`)
 - **black** -- code formatting
-- **flake8** -- style checks (`max-line-length=88`)
 - **ruff** -- fast linting with auto-fix
 - **codespell** -- spelling checks
 - **trailing-whitespace**, **end-of-file-fixer**, **check-yaml**, **check-json**, **check-toml**

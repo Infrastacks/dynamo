@@ -17,16 +17,18 @@
 #   4. On code change Tilt recompiles the binary and live-updates it into the
 #      running container — no full image rebuild needed.
 #
-# Prerequisites (must be in PATH):
-#   - Go >= 1.25        — compiles the manager binary locally
+# Prerequisites:
+#   - Go >= 1.26.3      — compiles the manager binary locally
 #   - tilt              — live-reload orchestrator (https://docs.tilt.dev/install.html)
-#   - helm v3           — renders the platform Helm chart
-#   - kubectl >= 1.29   — applies CRDs and creates the namespace
 #   - docker            — builds the live-update container image
 #   - A Kubernetes cluster reachable via your current kubeconfig context
 #
+# Auto-downloaded into ./bin/ on first run (via `make kubectl helm`):
+#   - helm v3           — renders the platform Helm chart
+#   - kubectl >= 1.29   — applies CRDs and creates the namespace
+#
 # Conditional (only when skip_codegen is false, the default):
-#   - yq v4+            — post-processes generated CRD YAML (run `make ensure-yq`)
+#   - yq v4+            — post-processes generated CRD YAML (run `make yq`)
 #   - python3 + pydantic — generates Pydantic models from Go types
 #
 # The tilt restart_process extension is auto-fetched on first `tilt up`.
@@ -38,11 +40,12 @@ load('ext://restart_process', 'docker_build_with_restart')
 # ---------------------------------------------------------------------------
 settings = {
     'namespace':            'dynamo-system',
-    'enable_nats':          True,       # required for DGD/DGDR workloads
+    'enable_nats':          False,      # only for explicit NATS-based transports/features
     'enable_etcd':          False,      # only if discoveryBackend is "etcd"
     'enable_kai_scheduler': False,      # GPU-aware scheduling for multi-node
     'enable_grove':         False,      # PodClique-based multi-node orchestration
     'skip_codegen':         False,      # skip make generate/manifests for faster iteration
+    'goarch':               'amd64',    # target architecture for operator binaries
     'image_pull_secret':    '',         # name of docker-registry Secret for private registries
     'helm_values':          {},         # extra --set overrides passed to helm template
 }
@@ -69,6 +72,7 @@ ENABLE_ETCD          = settings['enable_etcd']
 ENABLE_KAI_SCHEDULER = settings['enable_kai_scheduler']
 ENABLE_GROVE         = settings['enable_grove']
 IMAGE_PULL_SECRET    = settings['image_pull_secret']
+GOARCH               = settings['goarch']
 
 # ---------------------------------------------------------------------------
 # Operator version — passed as --operator-version to the manager binary.
@@ -97,7 +101,19 @@ OPERATOR_VERSION = settings.get('operator_version', _read_chart_app_version())
 # ---------------------------------------------------------------------------
 OPERATOR_DIR = os.getcwd()                                     # deploy/operator
 HELM_CHART   = os.path.join(OPERATOR_DIR, '..', 'helm', 'charts', 'platform')  # deploy/helm/charts/platform
-CRD_DIR      = os.path.join(HELM_CHART, 'components', 'operator', 'crds')
+CRD_DIR      = os.path.join(OPERATOR_DIR, 'config', 'crd', 'bases')
+
+# ---------------------------------------------------------------------------
+# Local tool binaries — ensure kubectl and helm are downloaded via `make`
+# so that all invocations use the pinned, version-suffixed copies in ./bin/.
+# The Makefile download targets create unversioned symlinks (e.g. bin/kubectl)
+# so we can reference them by their short names here.
+# ---------------------------------------------------------------------------
+TOOLS_BIN_DIR = os.path.join(OPERATOR_DIR, 'bin')
+local('make --directory="%s" kubectl helm' % OPERATOR_DIR, quiet=True)
+
+kubectl_cmd = os.path.join(TOOLS_BIN_DIR, 'kubectl')
+helm_cmd    = os.path.join(TOOLS_BIN_DIR, 'helm')
 
 IMG_NAME = 'controller'
 IMG_TAG  = 'tilt-dev'
@@ -105,10 +121,13 @@ IMG      = (REGISTRY + '/' + IMG_NAME) if REGISTRY else IMG_NAME
 IMG_REF  = IMG + ':' + IMG_TAG
 
 # ---------------------------------------------------------------------------
-# Compile the manager binary locally (much faster than building in Docker)
+# Compile operator binaries locally (much faster than building in Docker)
 # ---------------------------------------------------------------------------
 def compile_manager():
-    return 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o tilt_bin/manager ./cmd/main.go'
+    return 'CGO_ENABLED=0 GOOS=linux GOARCH=%s GOWORK=off go build -o tilt_bin/manager ./cmd/main.go' % GOARCH
+
+def compile_dgd_override_tool():
+    return 'CGO_ENABLED=0 GOOS=linux GOARCH=%s GOWORK=off go build -o tilt_bin/dgd-apply-overrides ./cmd/dgd-apply-overrides' % GOARCH
 
 local_resource(
     'manager-build',
@@ -124,19 +143,65 @@ local_resource(
     labels=['operator'],
 )
 
+local_resource(
+    'dgd-override-tool-build',
+    compile_dgd_override_tool(),
+    deps=[
+        'api/',
+        'cmd/dgd-apply-overrides/',
+        'internal/dgdoverride/',
+        'go.mod',
+        'go.sum',
+    ],
+    labels=['operator'],
+)
+
 # ---------------------------------------------------------------------------
 # CRDs — regenerate & apply via server-side apply on change
 # ---------------------------------------------------------------------------
 SKIP_CODEGEN = settings['skip_codegen']
-_crd_cmd = 'kubectl apply --server-side --force-conflicts -f ' + CRD_DIR
+_crd_cmd = (
+    'go run ./cmd/crd-apply --crds-dir=' + CRD_DIR +
+    ' --version=' + OPERATOR_VERSION +
+    ' --lpx-enabled=' + str(HELM_VALUES.get('dynamo-operator.lpx.enabled', False)).lower() +
+    ' --conversion-webhook-service-name=dynamo-dynamo-operator-webhook-service' +
+    ' --conversion-webhook-service-namespace=' + NAMESPACE
+)
 if not SKIP_CODEGEN:
     _crd_cmd = 'make generate && make manifests && ' + _crd_cmd
+
+_crds_deps = ['api/']
+if SKIP_CODEGEN:
+    _crds_deps.append(CRD_DIR)
 
 local_resource(
     'crds',
     _crd_cmd,
-    deps=['api/'],
+    deps=_crds_deps,
     ignore=['**/zz_generated.deepcopy.go'],
+    labels=['operator'],
+)
+
+# ---------------------------------------------------------------------------
+# Helm dependencies — update remote subcharts and package the local operator
+# subchart (file://components/operator).
+# ---------------------------------------------------------------------------
+
+# Ensure Helm repos for non-OCI dependencies are registered.
+local(helm_cmd + ' repo add --force-update nats https://nats-io.github.io/k8s/helm/charts/', quiet=True)
+local(helm_cmd + ' repo add --force-update bitnami https://charts.bitnami.com/bitnami', quiet=True)
+local(helm_cmd + ' repo update', quiet=True)
+
+# Initial sync at load time so render_helm() can succeed on a fresh checkout.
+# Chart.lock and packaged charts are ignored local artifacts, so refresh them
+# here before rendering instead of trusting stale workspace state.
+local(helm_cmd + ' dependency update ' + HELM_CHART, quiet=True)
+
+# Re-run when the local operator subchart or dependency list changes.
+local_resource(
+    'helm-dep-build',
+    helm_cmd + ' dependency update ' + HELM_CHART,
+    deps=[os.path.join(HELM_CHART, 'components', 'operator'), os.path.join(HELM_CHART, 'Chart.yaml')],
     labels=['operator'],
 )
 
@@ -144,7 +209,7 @@ local_resource(
 # Helm template → k8s_yaml
 #
 # Renders the production Helm chart (deploy/helm/charts/platform) with the
-# operator and required infrastructure (NATS by default). This gives you a
+# operator and explicitly enabled infrastructure. This gives you a
 # fully working cluster where you can apply DGDR/DGD resources and have them
 # reconcile into real workloads on your GPU nodes — while live-reloading the
 # controller binary on every code change.
@@ -156,13 +221,12 @@ local_resource(
 def render_helm():
     """Render the platform Helm chart with only the operator subchart enabled."""
 
-    helm_cmd = [
-        'helm', 'template', 'dynamo', HELM_CHART,
+    helm_template_cmd = [
+        helm_cmd, 'template', 'dynamo', HELM_CHART,
         '--namespace', NAMESPACE,
         '--set', 'dynamo-operator.enabled=true',
-        # Subcharts — NATS is on by default (workers need it)
-        '--set', 'nats.enabled=%s' % str(ENABLE_NATS).lower(),
-        '--set', 'dynamo-operator.nats.enabled=%s' % str(ENABLE_NATS).lower(),
+        # Optional infrastructure subcharts
+        '--set', 'global.nats.install=%s' % str(ENABLE_NATS).lower(),
         '--set', 'global.etcd.install=%s' % str(ENABLE_ETCD).lower(),
         '--set', 'global.kai-scheduler.install=%s' % str(ENABLE_KAI_SCHEDULER).lower(),
         '--set', 'global.grove.install=%s' % str(ENABLE_GROVE).lower(),
@@ -172,18 +236,17 @@ def render_helm():
         '--set', 'dynamo-operator.controllerManager.manager.image.pullPolicy=IfNotPresent',
         # We apply CRDs ourselves in the local_resource above
         '--set', 'dynamo-operator.upgradeCRD=false',
-        '--skip-crds',
     ]
 
     # Wire in imagePullSecrets when a pull secret is configured
     if IMAGE_PULL_SECRET:
-        helm_cmd += ['--set', 'dynamo-operator.imagePullSecrets[0].name=' + IMAGE_PULL_SECRET]
+        helm_template_cmd += ['--set', 'dynamo-operator.imagePullSecrets[0].name=' + IMAGE_PULL_SECRET]
 
     # Append user-provided Helm overrides from tilt-settings
     for k, v in HELM_VALUES.items():
-        helm_cmd += ['--set', '%s=%s' % (k, v)]
+        helm_template_cmd += ['--set', '%s=%s' % (k, v)]
 
-    data = local(helm_cmd, quiet=True)
+    data = local(helm_template_cmd, quiet=True)
 
     # Decode the YAML stream so we can patch individual documents
     decoded = decode_yaml_stream(data)
@@ -217,12 +280,12 @@ def render_helm():
     return encode_yaml_stream(patched)
 
 # Create the namespace before applying anything else
-local('kubectl create namespace %s || true' % NAMESPACE, quiet=True)
+local(kubectl_cmd + ' create namespace %s || true' % NAMESPACE, quiet=True)
 
 k8s_yaml(render_helm())
 
 # ---------------------------------------------------------------------------
-# Docker image — minimal container with just the compiled binary
+# Docker image — minimal container with the compiled operator binaries
 # ---------------------------------------------------------------------------
 DOCKERFILE = '''
 FROM alpine:3.20 AS base
@@ -231,16 +294,24 @@ FROM base
 WORKDIR /
 COPY ./tilt_bin/manager /manager
 COPY ./tilt_bin/manager /workspace/manager
+COPY ./tilt_bin/dgd-apply-overrides /dgd-apply-overrides
 ENTRYPOINT ["/manager"]
 '''
+
+operator_entrypoint = [
+    '/manager',
+    '--config=/etc/dynamo-operator/config.yaml',
+    '--operator-version=' + OPERATOR_VERSION,
+    '--operator-image=' + IMG_REF,
+    '--operator-image-pull-policy=IfNotPresent',
+]
 
 docker_build_with_restart(
     IMG_REF,
     context='.',
     dockerfile_contents=DOCKERFILE,
-    entrypoint=['/manager', '--config=/etc/dynamo-operator/config.yaml',
-                '--operator-version=' + OPERATOR_VERSION],
-    only=['./tilt_bin/manager'],
+    entrypoint=operator_entrypoint,
+    only=['./tilt_bin/manager', './tilt_bin/dgd-apply-overrides'],
     live_update=[
         sync('./tilt_bin/manager', '/manager'),
     ],
@@ -258,7 +329,12 @@ k8s_resource(
     new_name='operator',
     labels=['operator'],
     port_forwards=['8081:8081'],  # health endpoint
-    resource_deps=['crds', 'manager-build'],
+    resource_deps=[
+        'crds',
+        'manager-build',
+        'dgd-override-tool-build',
+        'helm-dep-build',
+    ],
 )
 
 # Group subchart workloads in the Tilt UI

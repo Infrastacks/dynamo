@@ -7,9 +7,15 @@ from typing import Any, AsyncGenerator, Dict, Optional
 import sglang as sgl
 
 from dynamo._core import Context
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
 from dynamo.sglang.publisher import DynamoSglangPublisher
-from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import (
+    DecodeWorkerHandler,
+    _validate_stop_token_ids,
+)
+from dynamo.sglang.request_handlers.llm.mm_disagg_utils import reject_unconsumed_media
+from dynamo.sglang.thinking_budget import thinking_budget_requested
 
 
 class DiffusionWorkerHandler(DecodeWorkerHandler):
@@ -64,19 +70,28 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
         Yields:
             Response dicts with token_ids or OpenAI-formatted chunks.
         """
+        if thinking_budget_requested(request):
+            raise InvalidArgument(
+                "thinking_token_budget is unsupported by diffusion language model workers"
+            )
+
         logging.debug(
             f"Starting diffusion generation for request {context.id()}, "
             f"input_tokens={len(request.get('token_ids', []))}"
         )
 
+        # The diffusion path never forwards media to the engine.
+        reject_unconsumed_media(request, consumes_media=False)
+
         # Get input parameters (tokens or text)
         input_param = self._get_input_param(request)
+        _validate_stop_token_ids(self, request)
 
         # Build sampling parameters
         sampling_params = self._build_sampling_params(request)
 
         # Generate trace info if tracing is enabled
-        trace_header = self._get_trace_header(context) if self.enable_trace else None
+        trace_header = context.trace_headers() if self.enable_trace else None
         trace_id = context.id() if trace_header else None
 
         async_gen = await self.engine.async_generate(
@@ -88,7 +103,7 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
         )
 
         # Process stream output (token-based or text-based)
-        if self.skip_tokenizer_init:
+        if not self.use_sglang_tokenizer:
             async for out in self._process_token_stream(async_gen, context):
                 yield out
         else:

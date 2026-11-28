@@ -2,15 +2,21 @@ package dynamo
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -20,8 +26,15 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+func init() {
+	if err := v1beta1.AddToScheme(scheme.Scheme); err != nil {
+		panic(err)
+	}
+}
 
 func TestResolveKaiSchedulerQueueName(t *testing.T) {
 	tests := []struct {
@@ -114,6 +127,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 		name               string
 		runtimeConfig      *controller_common.RuntimeConfig
 		validatedQueueName string
+		schedulerName      string
 		initialClique      *grovev1alpha1.PodCliqueTemplateSpec
 		expectedScheduler  string
 		expectedQueueLabel string
@@ -122,8 +136,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 		{
 			name: "grove disabled - no injection",
 			runtimeConfig: &controller_common.RuntimeConfig{
-				GroveEnabled:        false,
-				KaiSchedulerEnabled: true,
+				Gate: features.Gates{KaiScheduler: true},
 			},
 			validatedQueueName: "test-queue",
 			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
@@ -136,8 +149,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 		{
 			name: "kai-scheduler disabled - no injection",
 			runtimeConfig: &controller_common.RuntimeConfig{
-				GroveEnabled:        true,
-				KaiSchedulerEnabled: false,
+				Gate: features.Gates{Grove: true},
 			},
 			validatedQueueName: "test-queue",
 			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
@@ -150,8 +162,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 		{
 			name: "manual scheduler set - no injection",
 			runtimeConfig: &controller_common.RuntimeConfig{
-				GroveEnabled:        true,
-				KaiSchedulerEnabled: true,
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
 			},
 			validatedQueueName: "test-queue",
 			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
@@ -166,8 +177,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 		{
 			name: "both enabled, no manual scheduler - inject",
 			runtimeConfig: &controller_common.RuntimeConfig{
-				GroveEnabled:        true,
-				KaiSchedulerEnabled: true,
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
 			},
 			validatedQueueName: "test-queue",
 			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
@@ -175,15 +185,14 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 					PodSpec: corev1.PodSpec{},
 				},
 			},
-			expectedScheduler:  commonconsts.KaiSchedulerName,
+			expectedScheduler:  configv1alpha1.DefaultKaiSchedulerName,
 			expectedQueueLabel: "test-queue",
 			shouldInject:       true,
 		},
 		{
 			name: "inject with existing labels",
 			runtimeConfig: &controller_common.RuntimeConfig{
-				GroveEnabled:        true,
-				KaiSchedulerEnabled: true,
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
 			},
 			validatedQueueName: "custom-queue",
 			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
@@ -194,9 +203,89 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 					PodSpec: corev1.PodSpec{},
 				},
 			},
-			expectedScheduler:  commonconsts.KaiSchedulerName,
+			expectedScheduler:  configv1alpha1.DefaultKaiSchedulerName,
 			expectedQueueLabel: "custom-queue",
 			shouldInject:       true,
+		},
+		{
+			name: "custom KAI scheduler injects scheduler and queue",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
+			},
+			validatedQueueName: "runai-queue",
+			schedulerName:      "runai-scheduler",
+			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{SchedulerName: ""},
+				},
+			},
+			expectedScheduler:  "runai-scheduler",
+			expectedQueueLabel: "runai-queue",
+			shouldInject:       true,
+		},
+		{
+			name: "explicit custom KAI scheduler still receives queue",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
+			},
+			validatedQueueName: "runai-queue",
+			schedulerName:      "runai-scheduler",
+			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{SchedulerName: "runai-scheduler"},
+				},
+			},
+			expectedScheduler:  "runai-scheduler",
+			expectedQueueLabel: "runai-queue",
+			shouldInject:       true,
+		},
+		{
+			name: "explicit default KAI scheduler still receives queue",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
+			},
+			validatedQueueName: "test-queue",
+			schedulerName:      "",
+			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{SchedulerName: "kai-scheduler"},
+				},
+			},
+			expectedScheduler:  "kai-scheduler",
+			expectedQueueLabel: "test-queue",
+			shouldInject:       true,
+		},
+		{
+			name: "different override with custom KAI scheduler is preserved",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
+			},
+			validatedQueueName: "test-queue",
+			schedulerName:      "runai-scheduler",
+			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{SchedulerName: "other-scheduler"},
+				},
+			},
+			expectedScheduler:  "runai-scheduler",
+			expectedQueueLabel: "test-queue",
+			shouldInject:       false,
+		},
+		{
+			name: "old default is an unrelated override after changing KAI identity",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, KaiScheduler: true},
+			},
+			validatedQueueName: "test-queue",
+			schedulerName:      "runai-scheduler",
+			initialClique: &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{SchedulerName: "kai-scheduler"},
+				},
+			},
+			expectedScheduler:  "runai-scheduler",
+			expectedQueueLabel: "test-queue",
+			shouldInject:       false,
 		},
 	}
 
@@ -206,7 +295,7 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 			clique := tt.initialClique.DeepCopy()
 
 			// Call the function
-			injectKaiSchedulerIfEnabled(clique, tt.runtimeConfig, tt.validatedQueueName)
+			injectKaiSchedulerIfEnabled(clique, tt.runtimeConfig, tt.validatedQueueName, tt.schedulerName)
 
 			if tt.shouldInject {
 				// Verify scheduler name is injected
@@ -245,6 +334,71 @@ func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 						t.Errorf("queue label should not have been added")
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestInjectVolcanoSchedulerIfEnabled(t *testing.T) {
+	tests := []struct {
+		name              string
+		runtimeConfig     *controller_common.RuntimeConfig
+		initialScheduler  string
+		expectedScheduler string
+	}{
+		{
+			name: "grove disabled - no injection",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{VolcanoScheduler: true},
+			},
+			expectedScheduler: "",
+		},
+		{
+			name: "volcano scheduler disabled - no injection",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true},
+			},
+			expectedScheduler: "",
+		},
+		{
+			name: "manual scheduler set - no injection",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, VolcanoScheduler: true},
+			},
+			initialScheduler:  "manual-scheduler",
+			expectedScheduler: "manual-scheduler",
+		},
+		{
+			name: "both enabled, no manual scheduler - inject",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, VolcanoScheduler: true},
+			},
+			expectedScheduler: commonconsts.VolcanoSchedulerName,
+		},
+		{
+			name: "volcano scheduler already set - preserve",
+			runtimeConfig: &controller_common.RuntimeConfig{
+				Gate: features.Gates{Grove: true, VolcanoScheduler: true},
+			},
+			initialScheduler:  commonconsts.VolcanoSchedulerName,
+			expectedScheduler: commonconsts.VolcanoSchedulerName,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clique := &grovev1alpha1.PodCliqueTemplateSpec{
+				Spec: grovev1alpha1.PodCliqueSpec{
+					PodSpec: corev1.PodSpec{
+						SchedulerName: tt.initialScheduler,
+					},
+				},
+			}
+
+			injectVolcanoSchedulerIfEnabled(clique, tt.runtimeConfig)
+
+			if clique.Spec.PodSpec.SchedulerName != tt.expectedScheduler {
+				t.Errorf("expected schedulerName %v, got %v", tt.expectedScheduler, clique.Spec.PodSpec.SchedulerName)
 			}
 		})
 	}
@@ -329,7 +483,8 @@ func TestCheckPodCliqueReady(t *testing.T) {
 		existingPodClique  *grovev1alpha1.PodClique
 		wantReady          bool
 		wantReasonContains string
-		wantServiceStatus  v1alpha1.ServiceReplicaStatus
+		wantClassification string
+		wantServiceStatus  v1beta1.ComponentReplicaStatus
 	}{
 		{
 			name:               "PodClique not found",
@@ -337,18 +492,20 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			namespace:          "default",
 			wantReady:          false,
 			wantReasonContains: "resource not found",
-			wantServiceStatus:  v1alpha1.ServiceReplicaStatus{},
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:  v1beta1.ComponentKindPodClique,
+				ComponentNames: []string{"missing-podclique"},
+			},
 		},
 		{
 			name:         "PodClique fully ready",
 			resourceName: "ready-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "ready-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "ready-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 3,
 				},
@@ -356,17 +513,19 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           3,
 					ReadyReplicas:      3,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
-			wantReady: true,
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "ready-podclique",
-				ComponentNames:  []string{"ready-podclique"},
-				Replicas:        3,
-				UpdatedReplicas: 3,
-				ReadyReplicas:   ptr.To(int32(3)),
+			wantReady:          true,
+			wantClassification: "",
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodClique,
+				ComponentNames:    []string{"ready-podclique"},
+				Replicas:          3,
+				UpdatedReplicas:   3,
+				ReadyReplicas:     new(int32(3)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -374,11 +533,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "zero-replicas-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "zero-replicas-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "zero-replicas-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 0,
 				},
@@ -386,17 +543,18 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           0,
 					ReadyReplicas:      0,
 					UpdatedReplicas:    0,
-					ObservedGeneration: ptr.To(int64(1)),
+					ObservedGeneration: new(int64(1)),
 				},
 			},
-			wantReady: true,
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "zero-replicas-podclique",
-				ComponentNames:  []string{"zero-replicas-podclique"},
-				Replicas:        0,
-				UpdatedReplicas: 0,
-				ReadyReplicas:   ptr.To(int32(0)),
+			wantReady:          true,
+			wantClassification: "",
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodClique,
+				ComponentNames:    []string{"zero-replicas-podclique"},
+				Replicas:          0,
+				UpdatedReplicas:   0,
+				ReadyReplicas:     new(int32(0)),
+				ScheduledReplicas: new(int32(0)),
 			},
 		},
 		{
@@ -404,11 +562,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "stale-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "stale-podclique",
-					Namespace:  "default",
-					Generation: 3,
-				},
+				Name:       "stale-podclique",
+				Namespace:  "default",
+				Generation: 3,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 2,
 				},
@@ -416,18 +572,18 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           2,
 					ReadyReplicas:      2,
 					UpdatedReplicas:    2,
-					ObservedGeneration: ptr.To(int64(2)),
+					ObservedGeneration: new(int64(2)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "spec not yet processed",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "stale-podclique",
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:   v1beta1.ComponentKindPodClique,
 				ComponentNames:  []string{"stale-podclique"},
 				Replicas:        2,
 				UpdatedReplicas: 2,
-				ReadyReplicas:   ptr.To(int32(2)),
+				ReadyReplicas:   new(int32(2)),
 			},
 		},
 		{
@@ -435,11 +591,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "not-ready-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "not-ready-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "not-ready-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 3,
 				},
@@ -447,18 +601,20 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           3,
 					ReadyReplicas:      1,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
-			wantReasonContains: "desired=3, ready=1",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "not-ready-podclique",
-				ComponentNames:  []string{"not-ready-podclique"},
-				Replicas:        3,
-				UpdatedReplicas: 3,
-				ReadyReplicas:   ptr.To(int32(1)),
+			wantReasonContains: "scheduled but ready=1/3",
+			wantClassification: v1beta1.DGDReadyReasonPodsNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodClique,
+				ComponentNames:    []string{"not-ready-podclique"},
+				Replicas:          3,
+				UpdatedReplicas:   3,
+				ReadyReplicas:     new(int32(1)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -466,11 +622,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "not-updated-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "not-updated-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "not-updated-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 3,
 				},
@@ -478,18 +632,20 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           3,
 					ReadyReplicas:      3,
 					UpdatedReplicas:    2,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "desired=3, updated=2",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "not-updated-podclique",
-				ComponentNames:  []string{"not-updated-podclique"},
-				Replicas:        3,
-				UpdatedReplicas: 2,
-				ReadyReplicas:   ptr.To(int32(3)),
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodClique,
+				ComponentNames:    []string{"not-updated-podclique"},
+				Replicas:          3,
+				UpdatedReplicas:   2,
+				ReadyReplicas:     new(int32(3)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -497,11 +653,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "rolling-update-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "rolling-update-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "rolling-update-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 3,
 				},
@@ -509,18 +663,20 @@ func TestCheckPodCliqueReady(t *testing.T) {
 					Replicas:           4,
 					ReadyReplicas:      3,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  4,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "performing rolling update",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "rolling-update-podclique",
-				ComponentNames:  []string{"rolling-update-podclique"},
-				Replicas:        4,
-				UpdatedReplicas: 3,
-				ReadyReplicas:   ptr.To(int32(3)),
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodClique,
+				ComponentNames:    []string{"rolling-update-podclique"},
+				Replicas:          4,
+				UpdatedReplicas:   3,
+				ReadyReplicas:     new(int32(3)),
+				ScheduledReplicas: new(int32(4)),
 			},
 		},
 		{
@@ -528,11 +684,9 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			resourceName: "nil-observed-gen-podclique",
 			namespace:    "default",
 			existingPodClique: &grovev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "nil-observed-gen-podclique",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "nil-observed-gen-podclique",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueSpec{
 					Replicas: 2,
 				},
@@ -545,13 +699,13 @@ func TestCheckPodCliqueReady(t *testing.T) {
 			},
 			wantReady:          false,
 			wantReasonContains: "observedGeneration is nil",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:   v1alpha1.ComponentKindPodClique,
-				ComponentName:   "nil-observed-gen-podclique",
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:   v1beta1.ComponentKindPodClique,
 				ComponentNames:  []string{"nil-observed-gen-podclique"},
 				Replicas:        2,
 				UpdatedReplicas: 2,
-				ReadyReplicas:   ptr.To(int32(2)),
+				ReadyReplicas:   new(int32(2)),
 			},
 		},
 	}
@@ -577,15 +731,16 @@ func TestCheckPodCliqueReady(t *testing.T) {
 				WithStatusSubresource(objects...).
 				Build()
 
-			logger := log.FromContext(ctx)
-			ready, reason, serviceStatus := CheckPodCliqueReady(ctx, fakeKubeClient, tt.resourceName, tt.namespace, logger)
+			ready, reason, serviceStatus, classification, checkErr := CheckPodCliqueReady(ctx, fakeKubeClient, tt.resourceName, tt.namespace, log.FromContext(ctx))
 
+			g.Expect(checkErr).NotTo(gomega.HaveOccurred())
 			g.Expect(ready).To(gomega.Equal(tt.wantReady))
 			if tt.wantReasonContains != "" {
 				g.Expect(reason).To(gomega.ContainSubstring(tt.wantReasonContains))
 			} else {
 				g.Expect(reason).To(gomega.Equal(""))
 			}
+			g.Expect(classification).To(gomega.Equal(tt.wantClassification))
 			g.Expect(serviceStatus).To(gomega.Equal(tt.wantServiceStatus))
 		})
 	}
@@ -601,7 +756,8 @@ func TestCheckPCSGReady(t *testing.T) {
 		existingPCSG       *grovev1alpha1.PodCliqueScalingGroup
 		wantReady          bool
 		wantReasonContains string
-		wantServiceStatus  v1alpha1.ServiceReplicaStatus
+		wantClassification string
+		wantServiceStatus  v1beta1.ComponentReplicaStatus
 	}{
 		{
 			name:               "PCSG not found",
@@ -609,18 +765,20 @@ func TestCheckPCSGReady(t *testing.T) {
 			namespace:          "default",
 			wantReady:          false,
 			wantReasonContains: "resource not found",
-			wantServiceStatus:  v1alpha1.ServiceReplicaStatus{},
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:  v1beta1.ComponentKindPodCliqueScalingGroup,
+				ComponentNames: []string{"missing-pcsg"},
+			},
 		},
 		{
 			name:         "PCSG fully ready",
 			resourceName: "ready-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "ready-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "ready-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 3,
 				},
@@ -628,17 +786,19 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           3,
 					AvailableReplicas:  3,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
-			wantReady: true,
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "ready-pcsg",
+			wantReady:          true,
+			wantClassification: "",
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"ready-pcsg"},
 				Replicas:          3,
 				UpdatedReplicas:   3,
-				AvailableReplicas: ptr.To(int32(3)),
+				AvailableReplicas: new(int32(3)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -646,11 +806,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "zero-replicas-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "zero-replicas-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "zero-replicas-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 0,
 				},
@@ -658,17 +816,18 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           0,
 					AvailableReplicas:  0,
 					UpdatedReplicas:    0,
-					ObservedGeneration: ptr.To(int64(1)),
+					ObservedGeneration: new(int64(1)),
 				},
 			},
-			wantReady: true,
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "zero-replicas-pcsg",
+			wantReady:          true,
+			wantClassification: "",
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"zero-replicas-pcsg"},
 				Replicas:          0,
 				UpdatedReplicas:   0,
-				AvailableReplicas: ptr.To(int32(0)),
+				AvailableReplicas: new(int32(0)),
+				ScheduledReplicas: new(int32(0)),
 			},
 		},
 		{
@@ -676,11 +835,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "stale-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "stale-pcsg",
-					Namespace:  "default",
-					Generation: 3,
-				},
+				Name:       "stale-pcsg",
+				Namespace:  "default",
+				Generation: 3,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 2,
 				},
@@ -688,18 +845,18 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           2,
 					AvailableReplicas:  2,
 					UpdatedReplicas:    2,
-					ObservedGeneration: ptr.To(int64(2)),
+					ObservedGeneration: new(int64(2)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "spec not yet processed",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "stale-pcsg",
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"stale-pcsg"},
 				Replicas:          2,
 				UpdatedReplicas:   2,
-				AvailableReplicas: ptr.To(int32(2)),
+				AvailableReplicas: new(int32(2)),
 			},
 		},
 		{
@@ -707,11 +864,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "not-ready-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "not-ready-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "not-ready-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 3,
 				},
@@ -719,18 +874,20 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           3,
 					AvailableReplicas:  1,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
-			wantReasonContains: "desired=3, available=1",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "not-ready-pcsg",
+			wantReasonContains: "scheduled but available=1/3",
+			wantClassification: v1beta1.DGDReadyReasonPodsNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"not-ready-pcsg"},
 				Replicas:          3,
 				UpdatedReplicas:   3,
-				AvailableReplicas: ptr.To(int32(1)),
+				AvailableReplicas: new(int32(1)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -738,11 +895,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "not-updated-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "not-updated-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "not-updated-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 3,
 				},
@@ -750,18 +905,20 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           3,
 					AvailableReplicas:  3,
 					UpdatedReplicas:    2,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  3,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "desired=3, updated=2",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "not-updated-pcsg",
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"not-updated-pcsg"},
 				Replicas:          3,
 				UpdatedReplicas:   2,
-				AvailableReplicas: ptr.To(int32(3)),
+				AvailableReplicas: new(int32(3)),
+				ScheduledReplicas: new(int32(3)),
 			},
 		},
 		{
@@ -769,11 +926,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "rolling-update-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "rolling-update-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "rolling-update-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 3,
 				},
@@ -781,18 +936,20 @@ func TestCheckPCSGReady(t *testing.T) {
 					Replicas:           4,
 					AvailableReplicas:  3,
 					UpdatedReplicas:    3,
-					ObservedGeneration: ptr.To(int64(1)),
+					ScheduledReplicas:  4,
+					ObservedGeneration: new(int64(1)),
 				},
 			},
 			wantReady:          false,
 			wantReasonContains: "performing rolling update",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "rolling-update-pcsg",
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"rolling-update-pcsg"},
 				Replicas:          4,
 				UpdatedReplicas:   3,
-				AvailableReplicas: ptr.To(int32(3)),
+				AvailableReplicas: new(int32(3)),
+				ScheduledReplicas: new(int32(4)),
 			},
 		},
 		{
@@ -800,11 +957,9 @@ func TestCheckPCSGReady(t *testing.T) {
 			resourceName: "nil-observed-gen-pcsg",
 			namespace:    "default",
 			existingPCSG: &grovev1alpha1.PodCliqueScalingGroup{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "nil-observed-gen-pcsg",
-					Namespace:  "default",
-					Generation: 1,
-				},
+				Name:       "nil-observed-gen-pcsg",
+				Namespace:  "default",
+				Generation: 1,
 				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 					Replicas: 2,
 				},
@@ -817,13 +972,13 @@ func TestCheckPCSGReady(t *testing.T) {
 			},
 			wantReady:          false,
 			wantReasonContains: "observedGeneration is nil",
-			wantServiceStatus: v1alpha1.ServiceReplicaStatus{
-				ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-				ComponentName:     "nil-observed-gen-pcsg",
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantServiceStatus: v1beta1.ComponentReplicaStatus{
+				ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 				ComponentNames:    []string{"nil-observed-gen-pcsg"},
 				Replicas:          2,
 				UpdatedReplicas:   2,
-				AvailableReplicas: ptr.To(int32(2)),
+				AvailableReplicas: new(int32(2)),
 			},
 		},
 	}
@@ -850,20 +1005,102 @@ func TestCheckPCSGReady(t *testing.T) {
 				Build()
 
 			logger := log.FromContext(ctx)
-			ready, reason, serviceStatus := CheckPCSGReady(ctx, fakeKubeClient, tt.resourceName, tt.namespace, logger)
+			ready, reason, serviceStatus, classification, checkErr := CheckPCSGReady(ctx, fakeKubeClient, tt.resourceName, tt.namespace, logger)
 
+			g.Expect(checkErr).NotTo(gomega.HaveOccurred())
 			g.Expect(ready).To(gomega.Equal(tt.wantReady))
 			if tt.wantReasonContains != "" {
 				g.Expect(reason).To(gomega.ContainSubstring(tt.wantReasonContains))
 			} else {
 				g.Expect(reason).To(gomega.Equal(""))
 			}
+			g.Expect(classification).To(gomega.Equal(tt.wantClassification))
 			g.Expect(serviceStatus).To(gomega.Equal(tt.wantServiceStatus))
 		})
 	}
 }
 
-func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
+func TestEvaluateGroveReadinessUsesDeclaredLayout(t *testing.T) {
+	tests := []struct {
+		name       string
+		nodes      int32
+		gms        bool
+		undeclared bool
+	}{
+		{name: "standalone", nodes: 1},
+		{name: "multinode", nodes: 4},
+		{name: "inter-pod GMS", nodes: 1, gms: true},
+		{name: "multinode GMS", nodes: 4, gms: true},
+		{name: "undeclared standalone group", nodes: 1, undeclared: true},
+		{name: "undeclared multinode group", nodes: 4, undeclared: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			t.Log("Render the declared ordinary layout through the production renderer")
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "default",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm", Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+					ComponentName: "Worker", ComponentType: v1beta1.ComponentTypeWorker, Replicas: new(int32(2)),
+					Multinode: &v1beta1.MultinodeSpec{NodeCount: tt.nodes},
+					PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+						Name: commonconsts.MainContainerName, Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}}}},
+				}}},
+			}
+			if tt.gms {
+				dgd.Spec.Components[0].Experimental = &v1beta1.ExperimentalSpec{
+					GPUMemoryService: &v1beta1.GPUMemoryServiceSpec{Mode: v1beta1.GMSModeInterPod},
+				}
+			}
+			reader := newFakeGroveClient(g)
+			pcs, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, &configv1alpha1.OperatorConfiguration{},
+				&controller_common.RuntimeConfig{Gate: features.Gates{DRA: true}}, reader, &mockSecretsRetriever{}, nil, nil, false, nil)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+
+			t.Log("Prove emitted scaling groups use the component identity")
+			wantName, wantKind := pcs.Name+"-0-worker", v1beta1.ComponentKindPodClique
+			if dgd.Spec.Components[0].UsesPCSG() {
+				wantKind = v1beta1.ComponentKindPodCliqueScalingGroup
+				g.Expect(pcs.Spec.Template.PodCliqueScalingGroupConfigs).To(gomega.HaveLen(1))
+				g.Expect(pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Name).To(gomega.Equal("worker"))
+			} else {
+				g.Expect(pcs.Spec.Template.PodCliqueScalingGroupConfigs).To(gomega.BeEmpty())
+			}
+
+			t.Log("An undeclared runtime group in an observed PCS must not redirect ordinary readiness")
+			if tt.undeclared {
+				var names []string
+				for _, clique := range pcs.Spec.Template.Cliques {
+					names = append(names, clique.Name)
+				}
+				pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "undeclared", CliqueNames: names}}
+			}
+			readiness, err := EvaluateGroveReadiness(t.Context(), reader, dgd, nil, pcs)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(readiness.Ready).To(gomega.BeFalse())
+			g.Expect(readiness.ComponentStatuses).To(gomega.HaveLen(1))
+			g.Expect(readiness.ComponentStatuses["Worker"].ComponentKind).To(gomega.Equal(wantKind))
+			g.Expect(readiness.ComponentStatuses["Worker"].ComponentNames).To(gomega.Equal([]string{wantName}))
+
+			if dgd.Spec.Components[0].UsesPCSG() {
+				t.Log("Ordinary and GMS layouts use group availability without requiring child observations")
+				g.Expect(reader.Create(t.Context(), &grovev1alpha1.PodCliqueScalingGroup{
+					Name: wantName, Namespace: dgd.Namespace, Generation: 1,
+					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 2},
+					Status: grovev1alpha1.PodCliqueScalingGroupStatus{
+						Replicas: 2, AvailableReplicas: 2, UpdatedReplicas: 2, ObservedGeneration: new(int64(1)),
+					},
+				})).To(gomega.Succeed())
+				readiness, err = EvaluateGroveReadiness(t.Context(), reader, dgd, nil, pcs)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(readiness.Ready).To(gomega.BeTrue())
+			}
+		})
+	}
+}
+
+func TestEvaluateGroveReadiness(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
@@ -872,7 +1109,7 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 		existingGroveResources []client.Object
 		wantReady              bool
 		wantReason             string
-		wantServiceStatuses    map[string]v1alpha1.ServiceReplicaStatus
+		wantServiceStatuses    map[string]v1beta1.ComponentReplicaStatus
 	}{
 		{
 			name: "single-node service not ready - PodClique not ready",
@@ -880,18 +1117,16 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
 					"frontend": {
 						ServiceName:     "frontend",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeFrontend),
-						Replicas:        ptr.To(int32(2)),
+						Replicas:        new(int32(2)),
 					},
 				},
 			},
 			existingGroveResources: []client.Object{
 				&grovev1alpha1.PodClique{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-frontend",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-frontend",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueSpec{
 						Replicas: 2,
 					},
@@ -899,20 +1134,21 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           2,
 						UpdatedReplicas:    2,
 						ReadyReplicas:      1,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 			},
 			wantReady:  false,
-			wantReason: "podclique/test-dgd-0-frontend: desired=2, ready=1",
-			wantServiceStatuses: map[string]v1alpha1.ServiceReplicaStatus{
+			wantReason: "frontend: scheduled but ready=1/2",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
 				"frontend": {
-					ComponentKind:   v1alpha1.ComponentKindPodClique,
-					ComponentName:   "test-dgd-0-frontend",
-					ComponentNames:  []string{"test-dgd-0-frontend"},
-					Replicas:        2,
-					UpdatedReplicas: 2,
-					ReadyReplicas:   ptr.To(int32(1)),
+					ComponentKind:     v1beta1.ComponentKindPodClique,
+					ComponentNames:    []string{"test-dgd-0-frontend"},
+					Replicas:          2,
+					UpdatedReplicas:   2,
+					ReadyReplicas:     new(int32(1)),
+					ScheduledReplicas: new(int32(2)),
 				},
 			},
 		},
@@ -922,18 +1158,18 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
 					"decode": {
 						ServiceName:     "decode",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeDecode),
-						Replicas:        ptr.To(int32(2)),
+						Replicas:        new(int32(2)),
 						Multinode: &v1alpha1.MultinodeSpec{
 							NodeCount: 2,
 						},
 					},
 					"prefill": {
 						ServiceName:     "prefill",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypePrefill),
-						Replicas:        ptr.To(int32(3)),
+						Replicas:        new(int32(3)),
 						Multinode: &v1alpha1.MultinodeSpec{
 							NodeCount: 4,
 						},
@@ -942,10 +1178,8 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 			},
 			existingGroveResources: []client.Object{
 				&grovev1alpha1.PodCliqueScalingGroup{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-decode",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-decode",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 						Replicas: 2,
 					},
@@ -953,14 +1187,13 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           2,
 						UpdatedReplicas:    2,
 						AvailableReplicas:  2,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 				&grovev1alpha1.PodCliqueScalingGroup{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-prefill",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-prefill",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 						Replicas: 3,
 					},
@@ -968,28 +1201,29 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           3,
 						UpdatedReplicas:    3,
 						AvailableReplicas:  3,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  3,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 			},
 			wantReady:  true,
 			wantReason: "",
-			wantServiceStatuses: map[string]v1alpha1.ServiceReplicaStatus{
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
 				"decode": {
-					ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-					ComponentName:     "test-dgd-0-decode",
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 					ComponentNames:    []string{"test-dgd-0-decode"},
 					Replicas:          2,
 					UpdatedReplicas:   2,
-					AvailableReplicas: ptr.To(int32(2)),
+					AvailableReplicas: new(int32(2)),
+					ScheduledReplicas: new(int32(2)),
 				},
 				"prefill": {
-					ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-					ComponentName:     "test-dgd-0-prefill",
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 					ComponentNames:    []string{"test-dgd-0-prefill"},
 					Replicas:          3,
 					UpdatedReplicas:   3,
-					AvailableReplicas: ptr.To(int32(3)),
+					AvailableReplicas: new(int32(3)),
+					ScheduledReplicas: new(int32(3)),
 				},
 			},
 		},
@@ -999,9 +1233,9 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
 					"worker": {
 						ServiceName:     "worker",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeWorker),
-						Replicas:        ptr.To(int32(2)),
+						Replicas:        new(int32(2)),
 						Multinode: &v1alpha1.MultinodeSpec{
 							NodeCount: 4,
 						},
@@ -1010,10 +1244,8 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 			},
 			existingGroveResources: []client.Object{
 				&grovev1alpha1.PodCliqueScalingGroup{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-worker",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-worker",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 						Replicas: 2,
 					},
@@ -1021,20 +1253,21 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           2,
 						UpdatedReplicas:    2,
 						AvailableReplicas:  1,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 			},
 			wantReady:  false,
-			wantReason: "pcsg/test-dgd-0-worker: desired=2, available=1",
-			wantServiceStatuses: map[string]v1alpha1.ServiceReplicaStatus{
+			wantReason: "worker: scheduled but available=1/2",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
 				"worker": {
-					ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-					ComponentName:     "test-dgd-0-worker",
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 					ComponentNames:    []string{"test-dgd-0-worker"},
 					Replicas:          2,
 					UpdatedReplicas:   2,
-					AvailableReplicas: ptr.To(int32(1)),
+					AvailableReplicas: new(int32(1)),
+					ScheduledReplicas: new(int32(2)),
 				},
 			},
 		},
@@ -1044,24 +1277,24 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
 					"frontend": {
 						ServiceName:     "frontend",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeFrontend),
-						Replicas:        ptr.To(int32(1)),
+						Replicas:        new(int32(1)),
 					},
 					"decode": {
 						ServiceName:     "decode",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeDecode),
-						Replicas:        ptr.To(int32(2)),
+						Replicas:        new(int32(2)),
 						Multinode: &v1alpha1.MultinodeSpec{
 							NodeCount: 2,
 						},
 					},
 					"prefill": {
 						ServiceName:     "prefill",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypePrefill),
-						Replicas:        ptr.To(int32(2)),
+						Replicas:        new(int32(2)),
 						Multinode: &v1alpha1.MultinodeSpec{
 							NodeCount: 2,
 						},
@@ -1070,10 +1303,8 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 			},
 			existingGroveResources: []client.Object{
 				&grovev1alpha1.PodClique{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-frontend",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-frontend",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueSpec{
 						Replicas: 1,
 					},
@@ -1081,14 +1312,13 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           1,
 						UpdatedReplicas:    1,
 						ReadyReplicas:      1,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  1,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 				&grovev1alpha1.PodCliqueScalingGroup{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-decode",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-decode",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 						Replicas: 2,
 					},
@@ -1096,14 +1326,13 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           2,
 						UpdatedReplicas:    2,
 						AvailableReplicas:  1,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 				&grovev1alpha1.PodCliqueScalingGroup{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-dgd-0-prefill",
-						Namespace: "default",
-					},
+					Name:      "test-dgd-0-prefill",
+					Namespace: "default",
 					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
 						Replicas: 2,
 					},
@@ -1111,36 +1340,37 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 						Replicas:           2,
 						UpdatedReplicas:    2,
 						AvailableReplicas:  2,
-						ObservedGeneration: ptr.To(int64(1)),
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
 					},
 				},
 			},
 			wantReady:  false,
-			wantReason: "pcsg/test-dgd-0-decode: desired=2, available=1",
-			wantServiceStatuses: map[string]v1alpha1.ServiceReplicaStatus{
+			wantReason: "decode: scheduled but available=1/2",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
 				"frontend": {
-					ComponentKind:   v1alpha1.ComponentKindPodClique,
-					ComponentName:   "test-dgd-0-frontend",
-					ComponentNames:  []string{"test-dgd-0-frontend"},
-					Replicas:        1,
-					UpdatedReplicas: 1,
-					ReadyReplicas:   ptr.To(int32(1)),
+					ComponentKind:     v1beta1.ComponentKindPodClique,
+					ComponentNames:    []string{"test-dgd-0-frontend"},
+					Replicas:          1,
+					UpdatedReplicas:   1,
+					ReadyReplicas:     new(int32(1)),
+					ScheduledReplicas: new(int32(1)),
 				},
 				"decode": {
-					ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-					ComponentName:     "test-dgd-0-decode",
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 					ComponentNames:    []string{"test-dgd-0-decode"},
 					Replicas:          2,
 					UpdatedReplicas:   2,
-					AvailableReplicas: ptr.To(int32(1)),
+					AvailableReplicas: new(int32(1)),
+					ScheduledReplicas: new(int32(2)),
 				},
 				"prefill": {
-					ComponentKind:     v1alpha1.ComponentKindPodCliqueScalingGroup,
-					ComponentName:     "test-dgd-0-prefill",
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
 					ComponentNames:    []string{"test-dgd-0-prefill"},
 					Replicas:          2,
 					UpdatedReplicas:   2,
-					AvailableReplicas: ptr.To(int32(2)),
+					AvailableReplicas: new(int32(2)),
+					ScheduledReplicas: new(int32(2)),
 				},
 			},
 		},
@@ -1150,17 +1380,20 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
 					"frontend": {
 						ServiceName:     "frontend",
-						DynamoNamespace: ptr.To("default"),
+						DynamoNamespace: new("default"),
 						ComponentType:   string(commonconsts.ComponentTypeFrontend),
-						Replicas:        ptr.To(int32(1)),
+						Replicas:        new(int32(1)),
 					},
 				},
 			},
 			existingGroveResources: []client.Object{},
 			wantReady:              false,
-			wantReason:             "podclique/test-dgd-0-frontend: resource not found",
-			wantServiceStatuses: map[string]v1alpha1.ServiceReplicaStatus{
-				"frontend": {},
+			wantReason:             "frontend: resource not found",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
+				"frontend": {
+					ComponentKind:  v1beta1.ComponentKindPodClique,
+					ComponentNames: []string{"test-dgd-0-frontend"},
+				},
 			},
 		},
 	}
@@ -1176,15 +1409,14 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 
 			dgd := &v1alpha1.DynamoGraphDeployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-dgd",
-					Namespace: "default",
-				},
-				Spec: tt.dgdSpec,
+				Name:      "test-dgd",
+				Namespace: "default",
+				Spec:      tt.dgdSpec,
 			}
 
+			betaDGD := betaDGD(t, dgd)
 			var objects []client.Object
-			objects = append(objects, dgd)
+			objects = append(objects, betaDGD)
 			objects = append(objects, tt.existingGroveResources...)
 
 			fakeKubeClient := fake.NewClientBuilder().
@@ -1193,11 +1425,1035 @@ func Test_GetComponentReadinessAndServiceReplicaStatuses(t *testing.T) {
 				WithStatusSubresource(objects...).
 				Build()
 
-			ready, reason, serviceStatuses := GetComponentReadinessAndServiceReplicaStatuses(ctx, fakeKubeClient, dgd)
+			readiness, err := EvaluateGroveReadiness(ctx, fakeKubeClient, betaDGD, nil, nil)
+
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(readiness.Ready).To(gomega.Equal(tt.wantReady))
+			g.Expect(readiness.Message).To(gomega.Equal(tt.wantReason))
+
+			t.Log("Build the expected namespaces from the observed PCS availability")
+			wantServiceStatuses := make(map[string]v1beta1.ComponentReplicaStatus, len(tt.wantServiceStatuses))
+			for componentName, wantStatus := range tt.wantServiceStatuses {
+				component := betaDGD.GetComponentByName(componentName)
+				if component == nil {
+					continue
+				}
+				if !IsWorkerComponent(string(component.ComponentType)) {
+					wantStatus.RuntimeNamespace = betaDGD.GetDynamoNamespaceForComponent(component)
+				}
+				wantServiceStatuses[componentName] = wantStatus
+			}
+			g.Expect(readiness.ComponentStatuses).To(gomega.Equal(wantServiceStatuses))
+		})
+	}
+}
+
+func TestEvaluateGroveReadinessPublishesWorkerRuntimeNamespaceAfterCutover(t *testing.T) {
+	ctx := context.Background()
+	const (
+		componentName    = "prefill"
+		acceptedHash     = "accepted-worker-hash"
+		targetRevision   = "target-revision"
+		previousRevision = "previous-revision"
+	)
+
+	tests := []struct {
+		name                       string
+		activeNamespace            bool
+		pcsAccepted                bool
+		childRevision              string
+		updateInProgress           bool
+		updateEnded                bool
+		childReady                 bool
+		legacyPCS                  bool
+		pcsObservedGenerationAhead bool
+		childGenerationStale       bool
+		desiredReplicas            *int32
+		childReplicas              *int32
+		wantReady                  bool
+		wantNamespace              string
+	}{
+		{name: "unaccepted suffixed PCS leaves a new worker namespace empty", childRevision: previousRevision},
+		{name: "unaccepted legacy PCS preserves the previous worker namespace", legacyPCS: true, childRevision: previousRevision},
+		{name: "unaccepted PCS preserves the active worker namespace", activeNamespace: true, childRevision: targetRevision, updateEnded: true, childReady: true, wantReady: true, wantNamespace: "active"},
+		{name: "accepted PCS with a previous child revision preserves the active worker namespace", activeNamespace: true, pcsAccepted: true, childRevision: previousRevision, updateEnded: true, childReady: true, wantReady: true, wantNamespace: "active"},
+		{name: "accepted PCS initial realization publishes its rendered hash", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, wantReady: true, wantNamespace: acceptedHash},
+		{name: "accepted PCS with an unfinished child update preserves the active worker namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, updateInProgress: true, childReady: true, wantReady: true, wantNamespace: "active"},
+		{name: "accepted PCS revision publishes its rendered hash instead of the desired DGD hash", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, updateEnded: true, childReady: true, wantReady: true, wantNamespace: acceptedHash},
+		{name: "PCS observation ahead of its generation preserves the active worker namespace", activeNamespace: true, pcsAccepted: true, pcsObservedGenerationAhead: true, childRevision: targetRevision, updateEnded: true, childReady: true, wantReady: true, wantNamespace: "active"},
+		{name: "accepted PCS with a stale child generation preserves the active worker namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, updateEnded: true, childReady: true, childGenerationStale: true, wantNamespace: "active"},
+		{name: "cached pre-scale-up spec cannot publish readiness or the new namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(2)), wantNamespace: "active"},
+		{name: "cached pre-scale-down spec cannot publish readiness or the new namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(1)), childReplicas: new(int32(2)), wantNamespace: "active"},
+		{name: "cached zero replicas cannot complete scale-up", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(1)), childReplicas: new(int32(0)), wantNamespace: "active"},
+		{name: "scale-to-zero waits for the cached spec", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(0)), wantNamespace: "active"},
+		{name: "observed scale-up publishes readiness and the new namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(2)), childReplicas: new(int32(2)), wantReady: true, wantNamespace: acceptedHash},
+		{name: "observed scale-to-zero publishes readiness and the new namespace", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, desiredReplicas: new(int32(0)), childReplicas: new(int32(0)), wantReady: true, wantNamespace: acceptedHash},
+		{name: "omitted replicas preserve externally managed capacity", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, childReady: true, childReplicas: new(int32(2)), wantReady: true, wantNamespace: acceptedHash},
+		{name: "accepted completed PCS revision remains published after worker health loss", activeNamespace: true, pcsAccepted: true, childRevision: targetRevision, updateEnded: true, wantNamespace: acceptedHash},
+		{name: "accepted legacy PCS with an unfinished child preserves the active worker namespace", activeNamespace: true, pcsAccepted: true, legacyPCS: true, childRevision: targetRevision, updateInProgress: true, childReady: true, wantReady: true, wantNamespace: "active"},
+		{name: "accepted legacy PCS publishes the base namespace", pcsAccepted: true, legacyPCS: true, childRevision: targetRevision, updateEnded: true, childReady: true, wantReady: true, wantNamespace: "base"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build a DGD, PCS snapshot, and child status for the requested cutover state")
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "default",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{
+					BackendFramework: "vllm",
+					Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+						ComponentName: componentName,
+						ComponentType: v1beta1.ComponentTypePrefill,
+						Replicas:      tt.desiredReplicas,
+					}},
+				},
+			}
+			component := dgd.GetComponentByName(componentName)
+			desiredHash, err := ComputeDGDWorkersSpecHash(dgd)
+			if err != nil {
+				t.Fatalf("ComputeDGDWorkersSpecHash() error = %v", err)
+			}
+			if desiredHash == acceptedHash {
+				t.Fatal("test requires a desired DGD hash different from the accepted PCS hash")
+			}
+			baseNamespace := dgd.GetDynamoNamespaceForComponent(component)
+			if tt.activeNamespace {
+				dgd.Status.Components = map[string]v1beta1.ComponentReplicaStatus{
+					componentName: {RuntimeNamespace: ComponentRuntimeNamespace(baseNamespace, string(component.ComponentType), "active")},
+				}
+			}
+
+			labels := map[string]string{commonconsts.KubeLabelDynamoComponent: componentName}
+			if !tt.legacyPCS {
+				labels[commonconsts.KubeLabelDynamoWorkerHash] = acceptedHash
+			}
+			podCliqueSet := &grovev1alpha1.PodCliqueSet{
+				Name:       PCSNameForDGD(dgd, nil),
+				Namespace:  dgd.Namespace,
+				Generation: 1,
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{Labels: labels}},
+				}},
+				Status: grovev1alpha1.PodCliqueSetStatus{
+					ObservedGeneration:    new(int64(0)),
+					CurrentGenerationHash: ptr.To(targetRevision),
+				},
+			}
+			if tt.pcsAccepted {
+				podCliqueSet.Status.ObservedGeneration = new(int64(1))
+			}
+			if tt.pcsObservedGenerationAhead {
+				podCliqueSet.Status.ObservedGeneration = new(int64(2))
+			}
+			completedAt := metav1.Now()
+			childGeneration := int64(1)
+			if tt.childGenerationStale {
+				childGeneration = 2
+			}
+			replicas := ptr.Deref(tt.childReplicas, int32(1))
+			podClique := &grovev1alpha1.PodClique{
+				Name: GroveComponentResourceName(PCSNameForDGD(dgd, nil), componentName), Namespace: dgd.Namespace, Generation: childGeneration,
+				Spec: grovev1alpha1.PodCliqueSpec{Replicas: replicas},
+				Status: grovev1alpha1.PodCliqueStatus{
+					Replicas:                          replicas,
+					ReadyReplicas:                     replicas,
+					UpdatedReplicas:                   replicas,
+					ScheduledReplicas:                 replicas,
+					ObservedGeneration:                new(int64(1)),
+					CurrentPodCliqueSetGenerationHash: new(tt.childRevision),
+				},
+			}
+			if tt.updateInProgress || tt.updateEnded {
+				podClique.Status.UpdateProgress = &grovev1alpha1.PodCliqueUpdateProgress{}
+				if tt.updateEnded {
+					podClique.Status.UpdateProgress.UpdateEndedAt = &completedAt
+				}
+			}
+			if !tt.childReady {
+				podClique.Status.ReadyReplicas = 0
+			}
+
+			t.Log("Evaluate runtime namespace selection from the accepted PCS snapshot")
+			readiness, err := EvaluateGroveReadiness(ctx, newFakeGroveClient(gomega.NewWithT(t), podClique), dgd, nil, podCliqueSet)
+			if err != nil {
+				t.Fatalf("EvaluateGroveReadiness() error = %v", err)
+			}
+
+			t.Log("Verify the published namespace")
+			wantNamespace := tt.wantNamespace
+			if wantNamespace == "base" {
+				wantNamespace = baseNamespace
+			} else if wantNamespace != "" {
+				wantNamespace = ComponentRuntimeNamespace(baseNamespace, string(component.ComponentType), wantNamespace)
+			}
+			if readiness.Ready != tt.wantReady {
+				t.Fatalf("EvaluateGroveReadiness().Ready = %t, want %t", readiness.Ready, tt.wantReady)
+			}
+			if got := readiness.ComponentStatuses[componentName].RuntimeNamespace; got != wantNamespace {
+				t.Fatalf("runtime namespace = %q, want %q", got, wantNamespace)
+			}
+		})
+	}
+}
+
+func TestEvaluateGroveReadinessSwitchesWorkersAtomically(t *testing.T) {
+	ctx := context.Background()
+	const (
+		acceptedHash     = "accepted-worker-hash"
+		acceptedRevision = "accepted-revision"
+		previousRevision = "previous-revision"
+	)
+
+	tests := []struct {
+		name                  string
+		secondWorkerCompleted bool
+		wantSuffix            bool
+	}{
+		{name: "one worker at a previous revision keeps every worker on the active namespace"},
+		{name: "all workers at the accepted revision publish the same suffix", secondWorkerCompleted: true, wantSuffix: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build two workers with an accepted PCS revision and active namespaces")
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "default",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "prefill", ComponentType: v1beta1.ComponentTypePrefill},
+					{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeDecode},
+				}},
+			}
+			dgd.Status.Components = map[string]v1beta1.ComponentReplicaStatus{}
+			for i := range dgd.Spec.Components {
+				component := &dgd.Spec.Components[i]
+				dgd.Status.Components[component.ComponentName] = v1beta1.ComponentReplicaStatus{
+					RuntimeNamespace: ComponentRuntimeNamespace(dgd.GetDynamoNamespaceForComponent(component), string(component.ComponentType), "active"),
+				}
+			}
+
+			podCliqueSet := &grovev1alpha1.PodCliqueSet{
+				Name: PCSNameForDGD(dgd, nil), Namespace: dgd.Namespace, Generation: 1,
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{
+						{Labels: map[string]string{commonconsts.KubeLabelDynamoComponent: "prefill", commonconsts.KubeLabelDynamoWorkerHash: acceptedHash}},
+						{Labels: map[string]string{commonconsts.KubeLabelDynamoComponent: "decode", commonconsts.KubeLabelDynamoWorkerHash: acceptedHash}},
+					},
+				}},
+				Status: grovev1alpha1.PodCliqueSetStatus{ObservedGeneration: new(int64(1)), CurrentGenerationHash: ptr.To(acceptedRevision)},
+			}
+			completedAt := metav1.Now()
+			prefill := &grovev1alpha1.PodClique{
+				Name: GroveComponentResourceName(PCSNameForDGD(dgd, nil), "prefill"), Namespace: dgd.Namespace, Generation: 1,
+				Spec:   grovev1alpha1.PodCliqueSpec{Replicas: 1},
+				Status: grovev1alpha1.PodCliqueStatus{Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, ObservedGeneration: new(int64(1)), CurrentPodCliqueSetGenerationHash: ptr.To(acceptedRevision), UpdateProgress: &grovev1alpha1.PodCliqueUpdateProgress{UpdateEndedAt: &completedAt}},
+			}
+			decodeRevision := previousRevision
+			if tt.secondWorkerCompleted {
+				decodeRevision = acceptedRevision
+			}
+			decode := &grovev1alpha1.PodClique{
+				Name: GroveComponentResourceName(PCSNameForDGD(dgd, nil), "decode"), Namespace: dgd.Namespace, Generation: 1,
+				Spec:   grovev1alpha1.PodCliqueSpec{Replicas: 1},
+				Status: grovev1alpha1.PodCliqueStatus{Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, ObservedGeneration: new(int64(1)), CurrentPodCliqueSetGenerationHash: new(decodeRevision), UpdateProgress: &grovev1alpha1.PodCliqueUpdateProgress{UpdateEndedAt: &completedAt}},
+			}
+
+			t.Log("Evaluate the worker group against the single accepted PCS snapshot")
+			readiness, err := EvaluateGroveReadiness(ctx, newFakeGroveClient(gomega.NewWithT(t), prefill, decode), dgd, nil, podCliqueSet)
+			if err != nil {
+				t.Fatalf("EvaluateGroveReadiness() error = %v", err)
+			}
+
+			t.Log("Verify that all workers publish either the active or accepted namespace together")
+			for i := range dgd.Spec.Components {
+				component := &dgd.Spec.Components[i]
+				want := dgd.Status.Components[component.ComponentName].RuntimeNamespace
+				if tt.wantSuffix {
+					want = ComponentRuntimeNamespace(dgd.GetDynamoNamespaceForComponent(component), string(component.ComponentType), acceptedHash)
+				}
+				if got := readiness.ComponentStatuses[component.ComponentName].RuntimeNamespace; got != want {
+					t.Fatalf("component %q runtime namespace = %q, want %q", component.ComponentName, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateGroveReadinessPreservesPreviousWorkerNamespaceWithoutPodCliqueSet(t *testing.T) {
+	ctx := context.Background()
+	const componentName = "prefill"
+
+	t.Log("Build a worker with a previously published suffixed runtime namespace")
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: "test-dgd", Namespace: "default",
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+			ComponentName: componentName,
+			ComponentType: v1beta1.ComponentTypePrefill,
+		}}},
+	}
+	component := dgd.GetComponentByName(componentName)
+	previousNamespace := ComponentRuntimeNamespace(
+		dgd.GetDynamoNamespaceForComponent(component),
+		string(component.ComponentType),
+		"previous-worker-hash",
+	)
+	dgd.Status.Components = map[string]v1beta1.ComponentReplicaStatus{
+		componentName: {RuntimeNamespace: previousNamespace},
+	}
+	podClique := &grovev1alpha1.PodClique{
+		Name:       GroveComponentResourceName(PCSNameForDGD(dgd, nil), componentName),
+		Namespace:  dgd.Namespace,
+		Generation: 1,
+		Spec:       grovev1alpha1.PodCliqueSpec{Replicas: 1},
+		Status: grovev1alpha1.PodCliqueStatus{
+			Replicas:           1,
+			ReadyReplicas:      1,
+			UpdatedReplicas:    1,
+			ScheduledReplicas:  1,
+			ObservedGeneration: new(int64(1)),
+		},
+	}
+
+	t.Log("Evaluate readiness from an observed missing PodCliqueSet")
+	readiness, err := EvaluateGroveReadiness(ctx, newFakeGroveClient(gomega.NewWithT(t), podClique), dgd, nil, nil)
+
+	t.Log("Verify the missing PCS cannot replace the previously published namespace")
+	if err != nil {
+		t.Fatalf("EvaluateGroveReadiness() error = %v", err)
+	}
+	if !readiness.Ready {
+		t.Fatal("EvaluateGroveReadiness().Ready = false, want true")
+	}
+	if got := readiness.ComponentStatuses[componentName].RuntimeNamespace; got != previousNamespace {
+		t.Fatalf("runtime namespace = %q, want %q", got, previousNamespace)
+	}
+}
+
+func TestEvaluateGroveReadinessRejectsInvalidAcceptedWorkerPodCliqueSet(t *testing.T) {
+	ctx := context.Background()
+	const acceptedRevision = "accepted-revision"
+
+	tests := []struct {
+		name        string
+		cliques     []*grovev1alpha1.PodCliqueTemplateSpec
+		wantMessage string
+	}{
+		{
+			name: "missing worker clique",
+			cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{
+				Labels: map[string]string{
+					commonconsts.KubeLabelDynamoComponent:  "prefill",
+					commonconsts.KubeLabelDynamoWorkerHash: "worker-hash",
+				},
+			}},
+			wantMessage: "has no worker clique for component",
+		},
+		{
+			name: "mixed legacy and suffixed worker cliques",
+			cliques: []*grovev1alpha1.PodCliqueTemplateSpec{
+				{Labels: map[string]string{
+					commonconsts.KubeLabelDynamoComponent:  "prefill",
+					commonconsts.KubeLabelDynamoWorkerHash: "worker-hash",
+				}},
+				{Labels: map[string]string{
+					commonconsts.KubeLabelDynamoComponent: "decode",
+				}},
+			},
+			wantMessage: "mixes suffixed and legacy worker cliques",
+		},
+		{
+			name: "inconsistent worker hashes",
+			cliques: []*grovev1alpha1.PodCliqueTemplateSpec{
+				{Labels: map[string]string{
+					commonconsts.KubeLabelDynamoComponent:  "prefill",
+					commonconsts.KubeLabelDynamoWorkerHash: "prefill-hash",
+				}},
+				{Labels: map[string]string{
+					commonconsts.KubeLabelDynamoComponent:  "decode",
+					commonconsts.KubeLabelDynamoWorkerHash: "decode-hash",
+				}},
+			},
+			wantMessage: "has inconsistent worker hashes",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build an accepted PCS and completed worker children with the invalid layout")
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "default",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "prefill", ComponentType: v1beta1.ComponentTypePrefill},
+					{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeDecode},
+				}},
+			}
+			podCliqueSet := &grovev1alpha1.PodCliqueSet{
+				Name:       PCSNameForDGD(dgd, nil),
+				Namespace:  dgd.Namespace,
+				Generation: 1,
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					Cliques: tt.cliques,
+				}},
+				Status: grovev1alpha1.PodCliqueSetStatus{
+					ObservedGeneration:    new(int64(1)),
+					CurrentGenerationHash: ptr.To(acceptedRevision),
+				},
+			}
+			completedAt := metav1.Now()
+			children := make([]client.Object, 0, len(dgd.Spec.Components))
+			for i := range dgd.Spec.Components {
+				component := &dgd.Spec.Components[i]
+				children = append(children, &grovev1alpha1.PodClique{
+					Name:       GroveComponentResourceName(PCSNameForDGD(dgd, nil), component.ComponentName),
+					Namespace:  dgd.Namespace,
+					Generation: 1,
+					Spec:       grovev1alpha1.PodCliqueSpec{Replicas: 1},
+					Status: grovev1alpha1.PodCliqueStatus{
+						Replicas:                          1,
+						ReadyReplicas:                     1,
+						UpdatedReplicas:                   1,
+						ScheduledReplicas:                 1,
+						ObservedGeneration:                new(int64(1)),
+						CurrentPodCliqueSetGenerationHash: ptr.To(acceptedRevision),
+						UpdateProgress:                    &grovev1alpha1.PodCliqueUpdateProgress{UpdateEndedAt: &completedAt},
+					},
+				})
+			}
+
+			t.Log("Evaluate runtime namespace selection from the invalid accepted snapshot")
+			_, err := EvaluateGroveReadiness(ctx, newFakeGroveClient(gomega.NewWithT(t), children...), dgd, nil, podCliqueSet)
+
+			t.Log("Verify the invalid accepted layout is rejected rather than publishing a namespace")
+			if err == nil || !strings.Contains(err.Error(), tt.wantMessage) {
+				t.Fatalf("EvaluateGroveReadiness() error = %v, want message containing %q", err, tt.wantMessage)
+			}
+		})
+	}
+}
+
+func TestEvaluateGroveReadinessPublishesAcceptedNamespaceForZeroReplicaWorkers(t *testing.T) {
+	ctx := context.Background()
+	const (
+		componentName    = "prefill"
+		acceptedHash     = "accepted-worker-hash"
+		acceptedRevision = "accepted-revision"
+	)
+
+	tests := []struct {
+		name      string
+		multinode bool
+	}{
+		{name: "PodClique"},
+		{name: "PodCliqueScalingGroup", multinode: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build an accepted suffixed PCS and an initially realized zero-replica worker")
+			component := v1beta1.DynamoComponentDeploymentSharedSpec{
+				ComponentName: componentName,
+				ComponentType: v1beta1.ComponentTypePrefill,
+			}
+			if tt.multinode {
+				component.Multinode = &v1beta1.MultinodeSpec{NodeCount: 2}
+			}
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "default",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{component}},
+			}
+			podCliqueSet := &grovev1alpha1.PodCliqueSet{
+				Name:       PCSNameForDGD(dgd, nil),
+				Namespace:  dgd.Namespace,
+				Generation: 1,
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{
+						Labels: map[string]string{
+							commonconsts.KubeLabelDynamoComponent:  componentName,
+							commonconsts.KubeLabelDynamoWorkerHash: acceptedHash,
+						},
+					}},
+				}},
+				Status: grovev1alpha1.PodCliqueSetStatus{
+					ObservedGeneration:    new(int64(1)),
+					CurrentGenerationHash: ptr.To(acceptedRevision),
+				},
+			}
+			var child client.Object
+			if tt.multinode {
+				child = &grovev1alpha1.PodCliqueScalingGroup{
+					Name:       GroveComponentResourceName(PCSNameForDGD(dgd, nil), componentName),
+					Namespace:  dgd.Namespace,
+					Generation: 1,
+					Spec:       grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 0},
+					Status: grovev1alpha1.PodCliqueScalingGroupStatus{
+						ObservedGeneration:                new(int64(1)),
+						CurrentPodCliqueSetGenerationHash: ptr.To(acceptedRevision),
+					},
+				}
+				podCliqueSet.UID = "current-pcs"
+				child.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(podCliqueSet, grovev1alpha1.SchemeGroupVersion.WithKind("PodCliqueSet"))})
+			} else {
+				child = &grovev1alpha1.PodClique{
+					Name:       GroveComponentResourceName(PCSNameForDGD(dgd, nil), componentName),
+					Namespace:  dgd.Namespace,
+					Generation: 1,
+					Spec:       grovev1alpha1.PodCliqueSpec{Replicas: 0},
+					Status: grovev1alpha1.PodCliqueStatus{
+						ObservedGeneration:                new(int64(1)),
+						CurrentPodCliqueSetGenerationHash: ptr.To(acceptedRevision),
+					},
+				}
+			}
+
+			t.Log("Evaluate the accepted zero-replica revision")
+			readiness, err := EvaluateGroveReadiness(ctx, newFakeGroveClient(gomega.NewWithT(t), child), dgd, nil, podCliqueSet)
+
+			t.Log("Verify both child kinds publish the accepted worker namespace")
+			if err != nil {
+				t.Fatalf("EvaluateGroveReadiness() error = %v", err)
+			}
+			if !readiness.Ready {
+				t.Fatal("EvaluateGroveReadiness().Ready = false, want true")
+			}
+			dgdComponent := dgd.GetComponentByName(componentName)
+			wantNamespace := ComponentRuntimeNamespace(
+				dgd.GetDynamoNamespaceForComponent(dgdComponent),
+				string(dgdComponent.ComponentType),
+				acceptedHash,
+			)
+			if got := readiness.ComponentStatuses[componentName].RuntimeNamespace; got != wantNamespace {
+				t.Fatalf("runtime namespace = %q, want %q", got, wantNamespace)
+			}
+		})
+	}
+}
+
+func TestEvaluateGroveReadinessReadsEachGroveChildOnce(t *testing.T) {
+	ctx := context.Background()
+	g := gomega.NewWithT(t)
+	targetRevision := "target-revision"
+	completedAt := metav1.Now()
+
+	t.Log("Build a Grove worker whose accepted child revision has completed.")
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name:      "test-dgd",
+		Namespace: "default",
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+				ComponentName: "prefill",
+				ComponentType: v1beta1.ComponentTypePrefill,
+			}},
+		},
+	}
+	component := dgd.GetComponentByName("prefill")
+	podCliqueSet := &grovev1alpha1.PodCliqueSet{
+		Name:       PCSNameForDGD(dgd, nil),
+		Namespace:  dgd.Namespace,
+		Generation: 1,
+		Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+			Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{Labels: map[string]string{
+				commonconsts.KubeLabelDynamoComponent:  component.ComponentName,
+				commonconsts.KubeLabelDynamoWorkerHash: "accepted-worker-hash",
+			}}},
+		}},
+		Status: grovev1alpha1.PodCliqueSetStatus{
+			ObservedGeneration:    new(int64(1)),
+			CurrentGenerationHash: &targetRevision,
+		},
+	}
+	podClique := &grovev1alpha1.PodClique{
+		Name:       GroveComponentResourceName(PCSNameForDGD(dgd, nil), component.ComponentName),
+		Namespace:  dgd.Namespace,
+		Generation: 1,
+		Spec:       grovev1alpha1.PodCliqueSpec{Replicas: 1},
+		Status: grovev1alpha1.PodCliqueStatus{
+			Replicas:                          1,
+			ReadyReplicas:                     1,
+			UpdatedReplicas:                   1,
+			ScheduledReplicas:                 1,
+			ObservedGeneration:                new(int64(1)),
+			CurrentPodCliqueSetGenerationHash: &targetRevision,
+			UpdateProgress:                    &grovev1alpha1.PodCliqueUpdateProgress{UpdateEndedAt: &completedAt},
+		},
+	}
+
+	childReads := 0
+	g.Expect(grovev1alpha1.AddToScheme(scheme.Scheme)).To(gomega.Succeed())
+	reader := fake.NewClientBuilder().
+		WithScheme(scheme.Scheme).
+		WithObjects(podCliqueSet, podClique).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+				if _, ok := object.(*grovev1alpha1.PodClique); ok {
+					childReads++
+				}
+				return c.Get(ctx, key, object, options...)
+			},
+		}).
+		Build()
+
+	t.Log("Evaluate readiness and assert that namespace cutover reuses the child read.")
+	readiness, err := EvaluateGroveReadiness(ctx, reader, dgd, nil, podCliqueSet)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(readiness.Ready).To(gomega.BeTrue())
+	g.Expect(childReads).To(gomega.Equal(1))
+}
+
+// ---------------------------------------------------------------------------
+func TestGroveComponentRevisionStateHasCompletedAcceptedPCSRevision(t *testing.T) {
+	targetRevision := "target-revision"
+
+	tests := []struct {
+		name               string
+		generationObserved bool
+		updateInProgress   bool
+		finished           bool
+		replicas           int32
+		updatedReplicas    int32
+		desiredReplicas    int32
+		want               bool
+	}{
+		{name: "initial realization completes the PCS revision without update progress", generationObserved: true, replicas: 1, updatedReplicas: 1, desiredReplicas: 1, want: true},
+		{name: "completed component completes the PCS revision", generationObserved: true, updateInProgress: true, finished: true, replicas: 1, updatedReplicas: 1, desiredReplicas: 1, want: true},
+		{name: "zero-replica component completes after its update ends", generationObserved: true, updateInProgress: true, finished: true, want: true},
+		{name: "unobserved child generation keeps the PCS revision pending", finished: true, replicas: 1, updatedReplicas: 1, desiredReplicas: 1, want: false},
+		{name: "unfinished component keeps the PCS revision pending", generationObserved: true, updateInProgress: true, finished: false, replicas: 1, updatedReplicas: 1, desiredReplicas: 1, want: false},
+		{name: "component with stale update count keeps the PCS revision pending", generationObserved: true, finished: true, replicas: 1, desiredReplicas: 1, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Evaluate the child revision state against the accepted PCS revision.")
+			state := groveComponentRevisionState{
+				generationObserved:     tt.generationObserved,
+				currentPCSRevisionHash: &targetRevision,
+				replicas:               tt.replicas,
+				updatedReplicas:        tt.updatedReplicas,
+				desiredReplicas:        tt.desiredReplicas,
+				updateInProgress:       tt.updateInProgress,
+				updateEnded:            tt.finished,
+			}
+			completed := state.hasCompletedAcceptedPCSRevision(&targetRevision)
+			if completed != tt.want {
+				t.Fatalf("hasCompletedAcceptedPCSRevision() = %t, want %t", completed, tt.want)
+			}
+		})
+	}
+}
+
+// Ready-reason classification tests (merged from classification_test.go).
+// These exercise the DGD-level Ready reason returned as the 4th value of
+// the PodClique and PCSG-backed component evaluators, focusing on the capacity-before-
+// readiness branches (schedule-gated, scheduling condition, partial scheduled
+// count) that the readiness/serviceStatus tables above do not isolate.
+// ---------------------------------------------------------------------------
+
+// The Check*Ready classification tests below exercise the full Grove-status
+// reading path (client.Get + field/condition inspection) and assert the
+// DGD Ready reason string returned as the 4th value. They complement the
+// readiness tables by focusing on capacity-before-readiness classification
+// ordering.
+
+func TestCheckPodCliqueReadyClassification(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name               string
+		podClique          *grovev1alpha1.PodClique
+		wantReady          bool
+		wantClassification string
+		wantReasonContains string
+	}{
+		{
+			name: "fully ready",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          true,
+			wantClassification: "",
+		},
+		{
+			name: "scheduling condition InsufficientScheduledPods -> InsufficientCapacity",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 0, UpdatedReplicas: 3,
+				ScheduledReplicas: 1, ObservedGeneration: new(int64(1)),
+				Conditions: []metav1.Condition{{
+					Type:               groveconstants.ConditionTypePodCliqueScheduled,
+					Status:             metav1.ConditionFalse,
+					Reason:             groveconstants.ConditionReasonInsufficientScheduledPods,
+					LastTransitionTime: metav1.Now(),
+				}},
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "scheduling condition",
+		},
+		{
+			name: "schedule-gated replicas -> InsufficientCapacity",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 0, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ScheduleGatedReplicas: 2,
+				ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "schedule-gated",
+		},
+		{
+			name: "scheduled condition false with insufficient-pods reason -> InsufficientCapacity",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 0, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ObservedGeneration: new(int64(1)),
+				Conditions: []metav1.Condition{{
+					Type:               groveconstants.ConditionTypePodCliqueScheduled,
+					Status:             metav1.ConditionFalse,
+					Reason:             groveconstants.ConditionReasonInsufficientScheduledPods,
+					LastTransitionTime: metav1.Now(),
+				}},
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "scheduling condition",
+		},
+		{
+			name: "scheduled but not updated -> Updating",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: 2,
+				ScheduledReplicas: 3, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantReasonContains: "updated=2",
+		},
+		{
+			name: "rolling update (replicas != desired) -> Updating",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 4, ReadyReplicas: 3, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantReasonContains: "rolling update",
+		},
+		{
+			name: "scheduled and updated but not ready -> PodsNotReady",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 1, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonPodsNotReady,
+			wantReasonContains: "ready=1/3",
+		},
+		{
+			name:               "not found -> Unclassified",
+			podClique:          nil,
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantReasonContains: "resource not found",
+		},
+		{
+			name: "nil observedGeneration -> Unclassified",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: 3,
+				ScheduledReplicas: 3, ObservedGeneration: nil,
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantReasonContains: "observedGeneration is nil",
+		},
+		{
+			name: "capacity checked before readiness: schedule-gated AND unready -> InsufficientCapacity",
+			podClique: newPodClique(grovev1alpha1.PodCliqueStatus{
+				Replicas: 3, ReadyReplicas: 0, UpdatedReplicas: 3,
+				ScheduledReplicas: 1, ScheduleGatedReplicas: 2,
+				ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "schedule-gated",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
+
+			var objs []client.Object
+			if tt.podClique != nil {
+				objs = append(objs, tt.podClique)
+			}
+			c := newFakeGroveClient(g, objs...)
+			ready, reason, _, classification, checkErr := CheckPodCliqueReady(ctx, c, testPodCliqueName, "default", log.FromContext(ctx))
+			g.Expect(checkErr).NotTo(gomega.HaveOccurred())
 
 			g.Expect(ready).To(gomega.Equal(tt.wantReady))
-			g.Expect(reason).To(gomega.Equal(tt.wantReason))
-			g.Expect(serviceStatuses).To(gomega.Equal(tt.wantServiceStatuses))
+			g.Expect(classification).To(gomega.Equal(tt.wantClassification))
+			if tt.wantReasonContains != "" {
+				g.Expect(reason).To(gomega.ContainSubstring(tt.wantReasonContains))
+			}
 		})
+	}
+}
+
+func TestCheckPCSGReadyClassification(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name               string
+		pcsg               *grovev1alpha1.PodCliqueScalingGroup
+		wantReady          bool
+		wantClassification string
+		wantReasonContains string
+	}{
+		{
+			name: "fully ready",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 2, UpdatedReplicas: 2,
+				ScheduledReplicas: 2, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          true,
+			wantClassification: "",
+		},
+		{
+			name: "available below desired, fully scheduled -> PodsNotReady",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 0, UpdatedReplicas: 2,
+				ScheduledReplicas: 2, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonPodsNotReady,
+			wantReasonContains: "available=0/2",
+		},
+		{
+			name: "partial scheduled count below desired -> InsufficientCapacity",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 0, UpdatedReplicas: 2,
+				ScheduledReplicas: 1, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "scheduled=1/2",
+		},
+		{
+			name: "MinAvailableBreached=False with PCSG-scheduling reason -> InsufficientCapacity",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 0, UpdatedReplicas: 2,
+				ScheduledReplicas: 2, ObservedGeneration: new(int64(1)),
+				Conditions: []metav1.Condition{{
+					// Grove alpha.8 emits the scheduling-shortfall reason with
+					// Status=False (Status=True is the availability reason).
+					Type:               groveconstants.ConditionTypeMinAvailableBreached,
+					Status:             metav1.ConditionFalse,
+					Reason:             "InsufficientScheduledPodCliqueScalingGroupReplicas",
+					LastTransitionTime: metav1.Now(),
+				}},
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonInsufficientCapacity,
+			wantReasonContains: "min-available breached",
+		},
+		{
+			name: "scheduled but not updated -> Updating",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 2, UpdatedReplicas: 1,
+				ScheduledReplicas: 2, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonUpdating,
+			wantReasonContains: "updated=1",
+		},
+		{
+			name: "scheduled and updated but not available -> PodsNotReady",
+			pcsg: newPCSG(grovev1alpha1.PodCliqueScalingGroupStatus{
+				Replicas: 2, AvailableReplicas: 1, UpdatedReplicas: 2,
+				ScheduledReplicas: 2, ObservedGeneration: new(int64(1)),
+			}),
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonPodsNotReady,
+			wantReasonContains: "available=1/2",
+		},
+		{
+			name:               "not found -> Unclassified",
+			pcsg:               nil,
+			wantReady:          false,
+			wantClassification: v1beta1.DGDReadyReasonSomeResourcesNotReady,
+			wantReasonContains: "resource not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
+
+			var objs []client.Object
+			if tt.pcsg != nil {
+				objs = append(objs, tt.pcsg)
+			}
+			c := newFakeGroveClient(g, objs...)
+			ready, reason, _, classification, checkErr := CheckPCSGReady(ctx, c, testPCSGName, "default", log.FromContext(ctx))
+			g.Expect(checkErr).NotTo(gomega.HaveOccurred())
+
+			g.Expect(ready).To(gomega.Equal(tt.wantReady))
+			g.Expect(classification).To(gomega.Equal(tt.wantClassification))
+			if tt.wantReasonContains != "" {
+				g.Expect(reason).To(gomega.ContainSubstring(tt.wantReasonContains))
+			}
+		})
+	}
+}
+
+// --- test helpers ---
+
+// Fixed resource identity used by the classification tests. The helpers below
+// hardcode these so the names passed to the readiness evaluators stay in sync
+// with the object created in the fake client, and so the spec
+// replica count (which every case shares) is defined in one place. Only the
+// status varies per test case.
+const (
+	testPodCliqueName     = "pc"
+	testPodCliqueReplicas = 3
+	testPCSGName          = "pcsg"
+	testPCSGReplicas      = 2
+)
+
+func newPodClique(status grovev1alpha1.PodCliqueStatus) *grovev1alpha1.PodClique {
+	return &grovev1alpha1.PodClique{
+		Name: testPodCliqueName, Namespace: "default", Generation: 1,
+		Spec:   grovev1alpha1.PodCliqueSpec{Replicas: testPodCliqueReplicas},
+		Status: status,
+	}
+}
+
+func newPCSG(status grovev1alpha1.PodCliqueScalingGroupStatus) *grovev1alpha1.PodCliqueScalingGroup {
+	return &grovev1alpha1.PodCliqueScalingGroup{
+		Name: testPCSGName, Namespace: "default", Generation: 1,
+		Spec:   grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: testPCSGReplicas},
+		Status: status,
+	}
+}
+
+func newFakeGroveClient(g *gomega.WithT, objects ...client.Object) client.Client {
+	s := scheme.Scheme
+	g.Expect(grovev1alpha1.AddToScheme(s)).To(gomega.Succeed())
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(objects...).
+		WithStatusSubresource(objects...).
+		Build()
+}
+
+// TestGroveReadinessTransientErrorsPropagate verifies that a non-NotFound Get
+// error from a Grove child is returned as an error (so the reconcile retries and
+// does not advance ObservedGeneration), rather than folded into a normal
+// not-ready result. NotFound remains a legitimate not-ready state (covered by
+// the "not found" cases in TestCheckPodCliqueReady / TestCheckPCSGReady).
+func TestGroveReadinessTransientErrorsPropagate(t *testing.T) {
+	ctx := context.Background()
+	logger := log.FromContext(ctx)
+	transientErr := fmt.Errorf("transient API error")
+
+	newClient := func(g *gomega.WithT) client.Client {
+		s := scheme.Scheme
+		g.Expect(v1alpha1.AddToScheme(s)).To(gomega.Succeed())
+		g.Expect(v1beta1.AddToScheme(s)).To(gomega.Succeed())
+		g.Expect(grovev1alpha1.AddToScheme(s)).To(gomega.Succeed())
+		return fake.NewClientBuilder().
+			WithScheme(s).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *grovev1alpha1.PodClique, *grovev1alpha1.PodCliqueScalingGroup:
+						return transientErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).
+			Build()
+	}
+
+	t.Run("CheckPodCliqueReady returns error on non-NotFound get failure", func(t *testing.T) {
+		g := gomega.NewGomegaWithT(t)
+		c := newClient(g)
+		ready, _, _, classification, err := CheckPodCliqueReady(ctx, c, "test-pc", "default", logger)
+		g.Expect(err).To(gomega.HaveOccurred())
+		g.Expect(err.Error()).To(gomega.ContainSubstring("transient API error"))
+		g.Expect(ready).To(gomega.BeFalse())
+		// On a transient error we do not emit a classification; the reconcile retries.
+		g.Expect(classification).To(gomega.BeEmpty())
+	})
+
+	t.Run("CheckPCSGReady returns error on non-NotFound get failure", func(t *testing.T) {
+		g := gomega.NewGomegaWithT(t)
+		c := newClient(g)
+		ready, _, _, classification, err := CheckPCSGReady(ctx, c, "test-pcsg", "default", logger)
+		g.Expect(err).To(gomega.HaveOccurred())
+		g.Expect(err.Error()).To(gomega.ContainSubstring("transient API error"))
+		g.Expect(ready).To(gomega.BeFalse())
+		g.Expect(classification).To(gomega.BeEmpty())
+	})
+
+	t.Run("EvaluateGroveReadiness propagates a child read error", func(t *testing.T) {
+		g := gomega.NewGomegaWithT(t)
+		dgd := betaDGD(t, &v1alpha1.DynamoGraphDeployment{
+			Name: "test-dgd", Namespace: "default",
+			Spec: v1alpha1.DynamoGraphDeploymentSpec{
+				BackendFramework: "vllm",
+				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+					"frontend": {
+						ComponentType: string(commonconsts.ComponentTypeFrontend),
+						Replicas:      new(int32(1)),
+					},
+				},
+			},
+		})
+		c := newClient(g)
+		readiness, err := EvaluateGroveReadiness(ctx, c, dgd, nil, nil)
+		g.Expect(err).To(gomega.HaveOccurred())
+		g.Expect(err.Error()).To(gomega.ContainSubstring("transient API error"))
+		// A transient error is not a normal not-ready result: Ready is false and
+		// the error is what callers must act on.
+		g.Expect(readiness.Ready).To(gomega.BeFalse())
+	})
+}
+
+func TestBuildCliqueForRoleCustomKaiScheduler(t *testing.T) {
+	for _, backend := range []BackendFramework{BackendFrameworkVLLM, BackendFrameworkSGLang, BackendFrameworkTRTLLM} {
+		for _, nodes := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/nodes=%d", backend, nodes), func(t *testing.T) {
+				t.Log("Configure a custom KAI identity and expand the component's serving roles")
+				cfg := &configv1alpha1.OperatorConfiguration{}
+				cfg.Orchestrators.KaiScheduler.SchedulerName = "runai-scheduler"
+				component := &v1beta1.DynamoComponentDeploymentSharedSpec{
+					ComponentName: "Worker", ComponentType: commonconsts.ComponentTypeWorker,
+					Replicas: new(int32(1)),
+				}
+				dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "default"}
+				runtimeConfig := &controller_common.RuntimeConfig{
+					Gate: features.Gates{Grove: true, KaiScheduler: true},
+				}
+
+				t.Log("Render every role and verify the operator configuration reaches each clique")
+				for _, role := range expandRolesForComponent("Worker", component.Replicas, nodes, component) {
+					clique, err := buildCliqueForRole(cliqueParams{
+						ctx: t.Context(), r: role, component: component,
+						backendFramework: backend, secretsRetriever: &mockSecretsRetriever{},
+						dynamoDeployment: dgd, numberOfNodes: nodes, componentName: "Worker",
+						operatorConfig: cfg, runtimeConfig: runtimeConfig,
+						isMultinode: nodes > 1, usesPCSG: nodes > 1,
+						validatedQueueName: "runai-queue",
+					})
+					if err != nil {
+						t.Fatalf("render role %s: %v", role.Name, err)
+					}
+					if got := clique.Spec.PodSpec.SchedulerName; got != "runai-scheduler" {
+						t.Errorf("role %s schedulerName = %q", role.Name, got)
+					}
+					if got := clique.Labels[commonconsts.KubeLabelKaiSchedulerQueue]; got != "runai-queue" {
+						t.Errorf("role %s queue label = %q", role.Name, got)
+					}
+				}
+			})
+		}
 	}
 }

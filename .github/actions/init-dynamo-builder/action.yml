@@ -22,26 +22,28 @@ description: 'Route buildkit workers and bootstrap buildx builder for dynamo bui
 #
 # Usage examples:
 #   # Initialize for both architectures with general flavor:
-#   - uses: ./.github/actions/init-dynamo-builder
+#   - uses: $/.github/actions/init-dynamo-builder
 #     with:
 #       builder_name: my-builder
 #       flavor: general
 #       arch: 'linux/amd64,linux/arm64'
+#       namespace: buildkit
 #
 #   # Initialize for single architecture with specific flavor and CUDA version:
-#   - uses: ./.github/actions/init-dynamo-builder
+#   - uses: $/.github/actions/init-dynamo-builder
 #     with:
 #       builder_name: my-builder
 #       flavor: vllm
 #       arch: 'linux/amd64'
 #       cuda_version: '12.9'
+#       namespace: buildkit
 
 inputs:
   builder_name:
     description: 'Name for the buildx builder'
     required: true
   flavor:
-    description: 'Buildkit flavor (vllm, trtllm, sglang, general)'
+    description: 'Buildkit flavor (vllm, trtllm, sglang, triton, general)'
     required: false
     default: 'general'
   arch:
@@ -49,9 +51,13 @@ inputs:
     required: false
     default: 'linux/amd64'
   cuda_version:
-    description: 'CUDA version (12.9, 13.0). Optional for general flavor.'
+    description: 'CUDA version (13.0, 13.4). Optional for general flavor.'
     required: false
     default: ''
+  fresh_builder:
+    description: 'Skip remote worker routing and always use the K8s driver. Set by callers that want a fresh, isolated builder per run.'
+    required: false
+    default: 'false'
 
   # Passthrough inputs for bootstrap-buildkit (kubernetes fallback)
   ephemeral_storage:
@@ -60,8 +66,7 @@ inputs:
     default: '400Gi'
   namespace:
     description: 'Kubernetes namespace for buildkit pods'
-    required: false
-    default: 'buildkit'
+    required: true
   replicas:
     description: 'Number of buildkit replicas'
     required: false
@@ -88,8 +93,11 @@ runs:
   steps:
     - name: Route buildkit workers
       id: route-buildkit
+      if: inputs.fresh_builder != 'true'
       continue-on-error: true
       shell: bash
+      env:
+        BUILDKIT_NAMESPACE: ${{ inputs.namespace }}
       run: |
         CUDA_ARG=""
         if [[ -n "${{ inputs.cuda_version }}" ]]; then
@@ -108,6 +116,7 @@ runs:
 
     - name: Prepare worker addresses and platform
       id: prepare
+      if: inputs.fresh_builder != 'true'
       shell: bash
       env:
         AMD64_ADDRS: ${{ steps.route-buildkit.outputs[format('{0}_amd64', inputs.flavor)] }}
@@ -134,10 +143,10 @@ runs:
         fi
 
     - name: Bootstrap buildkit
-      uses: ./.github/actions/bootstrap-buildkit
+      uses: $/.github/actions/bootstrap-buildkit
       with:
         builder_name: ${{ inputs.builder_name }}
-        buildkit_worker_addresses: ${{ steps.prepare.outputs.worker_addresses }}
+        buildkit_worker_addresses: ${{ inputs.fresh_builder != 'true' && steps.prepare.outputs.worker_addresses || '' }}
         ephemeral_storage: ${{ inputs.ephemeral_storage }}
         namespace: ${{ inputs.namespace }}
         replicas: ${{ inputs.replicas }}
@@ -145,4 +154,4 @@ runs:
         requests_memory: ${{ inputs.requests_memory }}
         limits_memory: ${{ inputs.limits_memory }}
         tolerations: ${{ inputs.tolerations }}
-
+        suppress_fallback_warning: ${{ inputs.fresh_builder }}

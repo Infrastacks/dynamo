@@ -10,108 +10,194 @@
 # when building.
 
 dynamo:
-  cuda12.9:
-    base_image: nvcr.io/nvidia/cuda-dl-base
-    base_image_tag: 25.06-cuda12.9-devel-ubuntu24.04
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-  epp_image: us-central1-docker.pkg.dev/k8s-staging-images/gateway-api-inference-extension/epp:v0.5.1
+    # No baseline_sbom: dynamo-runtime is an unpublished wheel-builder image that
+    # skips compliance (see dynamo_runtime.Dockerfile). The published framework
+    # images + the wheels carry the attribution.
+    #
+    # Per-arch baseline convention (vllm/sglang/trtllm): the baseline_sbom value
+    # is a STEM; the licenses stage appends -${TARGETARCH}.cdx.json so each arch
+    # of a multi-arch build subtracts its own-arch floor (the @<digest8> is the
+    # shared multi-arch index digest).
+  # Dynamo's native Rust EPP (deploy/inference-gateway/ext-proc). This is the
+  # default value of the frontend's EPP_IMAGE build arg; the frontend copies
+  # /epp out of it. CI overrides EPP_IMAGE with the per-commit image it just
+  # built, so this default is what a plain `docker build` of the rendered
+  # Dockerfile resolves to.
+  epp_image: nvcr.io/nvidia/ai-dynamo/dynamo-epp:1.5.0
   frontend_image: nvcr.io/nvidia/base/ubuntu:noble-20250619
+  # Self-baseline of the ubuntu frontend base; the licenses stage subtracts it so
+  # frontend NOTICES attribute only what dynamo (+ the Rust EPP, via the SBOM
+  # the epp image carries) add on top.
+  frontend_baseline_sbom: ubuntu@7291df36
+  planner_build_image: python
+  planner_build_image_tag: 3.13.18-slim
+  planner_runtime_image: nvcr.io/nvidia/distroless/python
+  planner_runtime_image_tag: 3.13-v4.2.1
+  # Self-baseline of the distroless-python runtime; the licenses stage subtracts
+  # it so planner NOTICES attribute only what the builder adds on top.
+  planner_baseline_sbom: python@794a5902
+  # Planner-scoped interpreter. The planner uses a separate, newer CPython line
+  # from the global python_version below because it is the only stage whose
+  # interpreter is decoupled from the framework/runtime bases: the build stage
+  # FROMs python:${planner_build_image_tag} (Docker Hub), and the runtime
+  # stage FROMs nvcr.io/nvidia/distroless/python:${planner_runtime_image_tag}.
+  # Neither of those images pin the frontend or framework stacks. The global
+  # python_version cannot follow because (a) frontend.Dockerfile apt-installs
+  # python${PYTHON_VERSION}-dev on nvcr.io/nvidia/base/ubuntu:noble (Ubuntu
+  # 24.04 ships python3.12 with no python3.13 in its archive), and (b) the
+  # framework runtime images (vllm/vllm-openai, lmsysorg/sglang,
+  # nvcr.io/nvidia/tensorrt-llm/release) ship python3.12 with cp312 ABI wheels
+  # for torch/vllm/sglang/tensorrt-llm. Moving those is a separate change.
+  planner_python_version: "3.13"
   python_version: "3.12"
+  # Every stage must use the same uv: stages share one BuildKit uv cache mount,
+  # and uv rejects cache entries written by a newer version.
+  uv_version: "0.13.5"
+  go_version: "1.27.4"
 
-  nats_version: v2.10.28
-  etcd_version: v3.5.21
+  nats_version: v2.14.9
+  nats_commit: 9ece5884153a3e39a3904d53210b9b8b26dd7364
+  etcd_version: v3.5.35
+  etcd_commit: b0dc93710686bba178c9b6408e545be21d27b2ce
 
-  nixl_ref: 0.10.1
-  nixl_ucx_ref: v1.20.x
-  nixl_gdrcopy_ref: v2.5.1
-  nixl_ucx_efa_ref: 9d2b88a1f67faf9876f267658bd077b379b8bb76
-  nixl_libfabric_ref: v2.3.0
-  enable_kvbm: "true"
+  # PyPI NIXL version for the frontend, runtime and dev images.
+  # Keep nixl-sys in lib/memory/Cargo.toml at the same version.
+  nixl_ref: v1.5.0
+  # UCX for the XPU and CPU NIXL source builds.
+  nixl_ucx_ref: v1.22.0
   enable_media_ffmpeg: "false"
-  enable_gpu_memory_service: "false"
-  ffmpeg_version: "7.1"
-  efa_version: 1.45.1
+  enable_gpu_memory_service: "true"
+  # Built from source in wheel_builder with a narrow codec allowlist and
+  # --build-suffix=_dynamo, so the SONAMEs cannot collide with the FFmpeg another
+  # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and with
+  # the ffmpeg-next/video-rs pins in lib/llm/Cargo.toml, which track the FFmpeg
+  # major.
+  ffmpeg_version: "9.1"
+  # ffmpeg build inputs (only consumed when ENABLE_MEDIA_FFMPEG=true).
+  nv_codec_headers_ref: "n13.0.19.0"
+  libvpx_ref: "v1.14.1"
+  sccache_version: "v0.14.0"
+  efa_version: 1.51.0
 
 vllm:
-  cuda12.9:
-    base_image: nvcr.io/nvidia/cuda-dl-base
-    runtime_image: nvcr.io/nvidia/cuda
-    base_image_tag: 25.06-cuda12.9-devel-ubuntu24.04
-    runtime_image_tag: 12.9.1-runtime-ubuntu24.04
-    vllm_ref: v0.19.0
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
-    runtime_image: nvcr.io/nvidia/cuda
+    runtime_image: vllm/vllm-openai
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: 13.0.2-runtime-ubuntu24.04
-    vllm_ref: v0.19.0
+    runtime_image_tag: v0.34.0
+    vllm_omni_ref: "v0.34.0rc1"
+    # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
+    # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
+    # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
+    # adds over the clean NVIDIA CUDA floor (uv/rust stack, framework, codecs)
+    # rather than hiding it. Per-arch stem; the licenses stage appends
+    # -${TARGETARCH}.cdx.json. (GPL media codecs from vllm-openai are purged in
+    # the runtime image — see the codec-purge follow-up.)
+    baseline_sbom: cuda@2ab6381d
+  # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
+  # matching device block above; keys not set here keep the default values.
+  variants:
+    # NIM vLLM enterprise base: vllm/vllm-openai plus the NIM server stack.
+    # Not shipped from this repo; built by enterprise-ci.yml. The
+    # self-baseline subtracts the whole base so compliance only attributes what
+    # the Dynamo build adds.
+    enterprise:
+      cuda13.0:
+        runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
+        runtime_image_tag: 20261110-90f0ff8
+        baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
+        # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
+        # these three once the base ships 0.34.
+        vllm_omni_ref: "v0.33.0rc1"
+        transformers_version: "5.19.0"
+        tokenizers_version: "0.23.3"
   xpu:
-    base_image: intel/deep-learning-essentials
-    runtime_image: intel/deep-learning-essentials
-    base_image_tag: 2025.3.2-0-devel-ubuntu24.04
-    runtime_image_tag: 2025.3.2-0-devel-ubuntu24.04
-    vllm_ref: v0.17.1
+    base_image: vllm/vllm-openai-xpu
+    runtime_image: vllm/vllm-openai-xpu
+    base_image_tag: v0.34.0
+    runtime_image_tag: v0.34.0
+    baseline_sbom: vllm-openai-xpu@cb55d8cf
+    # NIXL for the XPU source build. CUDA uses upstream vLLM's NIXL.
+    # v1.5.2 is the NIXL vLLM 0.34 pins (requirements/kv_connectors.txt); its
+    # NIXL connector still accepts NIXL >= 1.5.0 (check_nixl_version).
+    nixl_ref: v1.5.2
+    nixl_ucx_ref: v1.23.0-rc1
   cpu:
     base_image: ubuntu
-    runtime_image: ubuntu
-    base_image_tag: 24.04
-    runtime_image_tag: 24.04
-    vllm_ref: v0.16.0
-  flashinf_ref: v0.6.6
-  lmcache_ref: 0.4.2
-  vllm_omni_ref: "v0.16.0"
-  max_jobs: "10"
-  enable_media_ffmpeg: "false"
+    runtime_image: vllm/vllm-openai-cpu
+    base_image_tag: 22.04
+    runtime_image_tag: v0.34.0
+    # No baseline_sbom: cpu images are unshipped and skip the compliance stages.
+    # NIXL for the CPU source build.
+    nixl_ref: v1.5.0
+    nixl_ucx_ref: v1.23.0-rc1
+  vllm_omni_ref: "v0.34.0"
+  enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
-  enable_kvbm: "true"
-  enable_modelexpress_p2p: "false"
-  modelexpress_ref: "3d73992ce6c10e52ddc54f7f12af35d27e173f15"
+  enable_modelexpress: "true"
+  modelexpress_version: "0.7.0"
 
 sglang:
-  cuda12.9:
-    base_image: nvcr.io/nvidia/cuda-dl-base
-    runtime_image: lmsysorg/sglang
-    base_image_tag: 25.06-cuda12.9-devel-ubuntu24.04
-    runtime_image_tag: v0.5.9-runtime
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: lmsysorg/sglang
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.5.9-cu130-runtime
-  enable_media_ffmpeg: "false"
+    runtime_image_tag: v0.5.23-cu130-runtime
+    # Baseline is the TRUE base of the third-party lmsysorg/sglang image,
+    # nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (Docker Hub; CUDA_VERSION=13.0.3,
+    # ubuntu24.04), NOT a self-baseline of lmsysorg/sglang.
+    # lmsysorg/sglang is built FROM this nvidia/cuda cudnn-devel base, so this
+    # attributes everything sglang adds over the clean NVIDIA CUDA+cuDNN floor
+    # (framework, python stack, system libs) rather than hiding it. Per-arch stem;
+    # the licenses stage appends -${TARGETARCH}.cdx.json. SGLang's codec-bearing
+    # Python wheels are purged in sglang_runtime.Dockerfile; only the in-tree VP9
+    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels link against that
+    # same codec-limited build for frontend video decoding.
+    baseline_sbom: cuda@0230b7f2
+  xpu:
+    base_image: lmsysorg/sglang
+    base_image_tag: v0.5.23-xpu
+    runtime_image: lmsysorg/sglang
+    runtime_image_tag: v0.5.23-xpu
+    baseline_sbom: sglang@f5627c5e
+    # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
+    nixl_ref: v1.5.0
+    nixl_ucx_ref: v1.23.0-rc1
+  enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
-  enable_kvbm: "false"
+  enable_modelexpress: "true"
+  modelexpress_version: "0.7.0"
 
 trtllm:
-  cuda13.1:
-    base_image: nvcr.io/nvidia/pytorch
-    runtime_image: nvcr.io/nvidia/cuda-dl-base
-    base_image_tag: 25.12-py3
-    runtime_image_tag: 25.12-cuda13.1-runtime-ubuntu24.04
+  cuda13.4:
+    base_image: nvcr.io/nvidia/cuda-dl-base
+    runtime_image: nvcr.io/nvidia/tensorrt-llm/release
+    # Keep on the cuda-dl-base release whose CUDA matches the runtime image (13.4.1 in 1.4.0rc4).
+    base_image_tag: 26.09-cuda13.4-devel-ubuntu24.04
+    runtime_image_tag: 1.4.0rc4
+    # Per-arch baseline stem (re-captured against tensorrt-llm/release, both arches).
+    baseline_sbom: release@813f751b
   enable_media_ffmpeg: "false"
-  enable_gpu_memory_service: "false"
-  enable_kvbm: "true"
-  python_version: "3.12"
-  index_url: https://pypi.nvidia.com/
-  pip_wheel_dir: /tmp/trtllm_wheel/
-  pip_wheel: tensorrt-llm==1.3.0rc8
-  trtllm_wheel_image: nvcr.io/nvidia/tensorrt-llm/release:${TENSORRTLLM_PIP_WHEEL#*==}
+  enable_gpu_memory_service: "true"
 
-  github_trtllm_commit: v1.3.0rc8
-  torch_version: 2.10.0a0+b4e4ee81d3.nv25.12
-  torch_tensorrt_version: 2.10.0a0
-  torchvision_version: 0.25.0a0+ca221243
-  torchao_ver: 0.15.0+git01374eb5
-  torchdata_ver: 0.11.0
-  torchtitan_ver: 0.2.0
-  jinja2_version: 3.1.6
-  sympy_version: 1.14.0
-  pytorch_triton_ver: 3.5.1+gitbfeb0668.nv25.12
-  flash_attn_version: 2.7.4.post1+25.12
-  flashinfer_python_ver: 0.6.1
-  has_trtllm_context: "0"
+triton:
+  # The runtime image is the upstream Triton Inference Server release from NGC
+  # (nvcr.io/nvidia/tritonserver:<tag>-py3), with Dynamo's source-built wheels on
+  # top. base_image (cuda-dl-base) builds the dynamo_base and wheel_builder helper
+  # stages. Override --build-arg RUNTIME_IMAGE_TAG for a different Triton release.
+  cuda13.4:
+    base_image: nvcr.io/nvidia/cuda-dl-base
+    runtime_image: nvcr.io/nvidia/tritonserver
+    # Build toolchain only, pinned to CUDA 13.1: the Rust cudarc crate rejects 13.4 at build time.
+    # The wheels load CUDA dynamically, so they run on the 13.4 runtime image regardless.
+    # Matches trtllm's base_image_tag so Triton reuses the trtllm BuildKit pool cache (route_buildkit.sh); if it diverges, route Triton back to general.
+    base_image_tag: 26.02-cuda13.1-devel-ubuntu24.04
+    runtime_image_tag: 26.11-py3
+  enable_media_ffmpeg: "false"
+  enable_gpu_memory_service: "true"
 
 # ─── Air-Gap / Private Registry Overrides ────────────────────────────────
 # Override these to point at internal registries for air-gapped builds.

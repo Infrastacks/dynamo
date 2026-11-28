@@ -1,15 +1,22 @@
-#### Overview:
+### Overview
 
-<!-- Describe your pull request here. Please read the text below the line, and make sure you follow the checklist.-->
+### Key Changes
 
-#### Details:
+### Validation
 
-<!-- Describe the changes made in this PR. -->
+### Issues and Ongoing Work
 
-#### Where should the reviewer start?
+- Closes #XXXX
+  <!-- The `PR Issue Link` check verifies this. It is advisory today and becomes required when `release/1.7.0` is cut. -->
 
-<!-- call out specific files that should be looked at closely -->
+<details>
+<summary>Pull Request Checklist</summary>
 
-#### Related Issues: (use one of the action keywords Closes / Fixes / Resolves / Relates to)
+- [ ] I used Dynamo's `/pr-checklist` skill.
 
-- closes GitHub issue: #xxx
+</details>
+
+**Maintainer CI commands:** `/ok to test <sha>` starts full CI.
+`/rerun ci` retries failed jobs for the current commit.
+See [Contribution Flow](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/community/contributing/contribution-flow.mdx)
+for access requirements and retry limits.

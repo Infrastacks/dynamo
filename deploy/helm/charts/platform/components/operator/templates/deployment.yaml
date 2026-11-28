@@ -32,7 +32,29 @@ metadata:
 spec:
   replicas: {{ .Values.controllerManager.replicas }}
   strategy:
+    # Cluster-wide installations use RollingUpdate with zero allowed
+    # unavailability: the old ReplicaSet pods are only terminated after new
+    # (surge) pods become Ready, so DGD reconciliation and the CRD conversion
+    # webhook stay available across chart upgrades. The operator is
+    # leader-elected, so a brief overlap of old/new generations is safe.
+    # See #15411 for the background (Recreate took availability to zero on
+    # every upgrade).
+    #
+    # Namespace-restricted installations keep Recreate: the namespace-scope
+    # marker lease (LeaseManager.Stop) is deleted unconditionally on shutdown
+    # and assumes a single live restricted operator (see lease_manager.go:
+    # "only one operator instance in namespace-restricted mode"). A rolling
+    # overlap of old/new restricted pods would let the cluster-wide operator
+    # briefly process the tenant namespace while the replacement is still
+    # responsible for it (review r4165554147).
+    {{- if .Values.namespaceRestriction.enabled }}
     type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       control-plane: controller-manager
@@ -42,9 +64,15 @@ spec:
       labels:
         control-plane: controller-manager
       {{- include "dynamo-operator.selectorLabels" . | nindent 8 }}
+        {{- with .Values.controllerManager.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         kubectl.kubernetes.io/default-container: manager
         checksum/config: {{ include (print $.Template.BasePath "/operator-config.yaml") . | sha256sum }}
+        {{- with .Values.controllerManager.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -58,7 +86,11 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.upgradeCRD }}
+      {{- with .Values.controllerManager.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and (not .Values.namespaceRestriction.enabled) .Values.upgradeCRD }}
       initContainers:
       - name: crd-apply
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag | default .Chart.AppVersion }}
@@ -68,11 +100,19 @@ spec:
         args:
           - "--crds-dir=/opt/dynamo-operator/crds/"
           - "--version={{ .Chart.AppVersion }}"
+          - "--lpx-enabled={{ .Values.lpx.enabled }}"
+          - "--conversion-webhook-service-name={{ include "dynamo-operator.fullname" . }}-webhook-service"
+          - "--conversion-webhook-service-namespace={{ .Release.Namespace }}"
       {{- end }}
       containers:
       - args:
         - --config=/etc/dynamo-operator/config.yaml
         - --operator-version={{ .Chart.AppVersion }}
+        - {{ printf "--operator-image=%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.image.tag | default .Chart.AppVersion) | quote }}
+        - {{ printf "--operator-image-pull-policy=%s" (.Values.controllerManager.manager.image.pullPolicy | default "IfNotPresent") | quote }}
+        {{- with .Values.controllerManager.manager.dgdrDefaultImage }}
+        - {{ printf "--dgdr-default-image=%s" . | quote }}
+        {{- end }}
         command:
         - /manager
         env:
@@ -81,6 +121,14 @@ spec:
         {{- end }}
         - name: KUBERNETES_CLUSTER_DOMAIN
           value: {{ quote .Values.kubernetesClusterDomain }}
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         imagePullPolicy: {{ .Values.controllerManager.manager.image.pullPolicy | quote }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag | default .Chart.AppVersion }}
         livenessProbe:
@@ -103,6 +151,7 @@ spec:
             port: 8081
           initialDelaySeconds: 5
           periodSeconds: 10
+          timeoutSeconds: 5
         resources: {{- toYaml .Values.controllerManager.manager.resources | nindent
           10 }}
         securityContext: {{- toYaml .Values.controllerManager.manager.containerSecurityContext
@@ -114,6 +163,9 @@ spec:
         - mountPath: /tmp/k8s-webhook-server/serving-certs
           name: cert
           readOnly: true
+        {{- with .Values.controllerManager.manager.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       securityContext:
         runAsNonRoot: true
       serviceAccountName: {{ include "dynamo-operator.fullname" . }}-controller-manager
@@ -129,3 +181,6 @@ spec:
           # Allow the pod to start before the secret exists so the
           # in-operator cert-controller can bootstrap it at runtime.
           optional: true
+      {{- with .Values.controllerManager.manager.volumes }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
