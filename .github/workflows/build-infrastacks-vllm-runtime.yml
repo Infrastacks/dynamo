@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CUDA_VERSION: '12.9'
+  CUDA_VERSION: '13.0'
   IMAGE_REPO: ghcr.io/infrastacks/dynamo-vllm-runtime
   IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4
 
@@ -86,6 +86,7 @@ jobs:
           docker buildx build \
             --progress=plain \
             --platform linux/amd64 \
+            --target runtime \
             --tag "${IMAGE_TAG}" \
             --tag "${IMAGE_REPO}:1.1.0-t4-${{ github.sha }}" \
             --build-arg REGISTRY_GHCR=ghcr.io \
