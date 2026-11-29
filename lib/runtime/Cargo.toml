@@ -31,11 +31,10 @@ tcp-low-latency = [] # Enable Linux-specific TCP optimizations (TCP_QUICKACK, SO
 # with this feature has no libnvToolsExt.so dependency (CUDA 12.9+ no longer ships that library).
 # Its build script runs bindgen, so the build needs libclang (already required by nixl-sys).
 nvtx = ["dep:nvtx-sys"]
-# FIPS 140-3 build. Selects the aws-lc-rs provider and refuses any TLS config whose provider
-# does not report a validated module. The validated module itself (`rustls/fips`, which pulls
-# aws-lc-fips-sys and needs cmake + Go) is not wired yet: aws-lc-fips-sys is not in Cargo.lock.
-# Until it is, a `--features fips` binary fails closed when it builds a TLS config.
-fips = []
+# FIPS 140-3 build. Links the validated AWS-LC module (aws-lc-fips-sys) through `rustls/fips`,
+# which also enables `aws-lc-rs/fips` and `webpki/aws-lc-rs-fips`. The build needs cmake, Go and
+# a C compiler. A TLS config whose provider does not report a validated module is refused.
+fips = ["rustls/fips"]
 
 [dependencies]
 velo = { workspace = true }

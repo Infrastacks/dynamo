@@ -727,10 +727,14 @@ mod tests {
             .unwrap();
         assert!(cpu.len() >= 64);
         assert!(cpu.ends_with(&tee_report_data(&expected)));
+        // The mock GPU evidence is a fixed prefix followed by reportDataHash.
         let gpu = base64::engine::general_purpose::STANDARD
             .decode(&bundle.evidence.gpu_evidence_base64)
             .unwrap();
-        assert!(gpu.len() >= 64);
+        let prefix = b"MOCK-GPU-EVIDENCE/NOT-HARDWARE-EVIDENCE/";
+        assert_eq!(gpu.len(), prefix.len() + expected.len());
+        assert_eq!(&gpu[..prefix.len()], prefix);
+        assert_eq!(&gpu[prefix.len()..], &expected);
     }
 
     #[test]
@@ -740,6 +744,21 @@ mod tests {
         let b = build_attestation_bundle(&state, [0x02; 32]).unwrap();
         assert_ne!(a.evidence.report_data_hash, b.evidence.report_data_hash);
         assert_eq!(a.tls_spki_sha256, b.tls_spki_sha256);
+
+        let gpu_suffix = |bundle: &AttestationBundle| {
+            let gpu = base64::engine::general_purpose::STANDARD
+                .decode(&bundle.evidence.gpu_evidence_base64)
+                .unwrap();
+            let hash = decode_lower_hex_32(&bundle.evidence.report_data_hash).unwrap();
+            assert!(gpu.len() > hash.len());
+            assert_eq!(&gpu[gpu.len() - hash.len()..], &hash);
+            gpu
+        };
+        assert_ne!(
+            gpu_suffix(&a),
+            gpu_suffix(&b),
+            "a different nonce must change the GPU evidence"
+        );
     }
 
     #[test]
@@ -757,6 +776,28 @@ mod tests {
                 "requested FIPS must not be reported as validated"
             );
         }
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_build_bundle_reports_a_validated_module_without_a_dev_override() {
+        use dynamo_runtime::tls_utils::{TlsPolicy, crypto_provider};
+        let strict = TlsPolicy {
+            fips_mode: true,
+            confidential_mode: true,
+            allow_unvalidated_dev: false,
+        };
+        let result = strict.check_provider(&crypto_provider());
+        assert!(result.is_ok(), "{result:?}");
+
+        let identity = EnclaveIdentity::generate(&MANIFEST, &IMAGE).unwrap();
+        let mut policy = mock_policy();
+        policy.fips_mode = true;
+        let state = ConfidentialState::new(policy, identity, Arc::new(MockAttestationProvider));
+        let bundle = build_attestation_bundle(&state, [0x44; 32]).unwrap();
+        assert!(bundle.fips_mode);
+        let json = serde_json::to_value(&bundle).unwrap();
+        assert_eq!(json["fipsMode"], serde_json::Value::Bool(true));
     }
 
     #[tokio::test]

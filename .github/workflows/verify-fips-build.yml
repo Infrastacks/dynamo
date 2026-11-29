@@ -1,0 +1,87 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds dynamo-runtime and dynamo-llm with the `fips` feature, which links the
+# FIPS 140-3 validated AWS-LC module (aws-lc-fips-sys), and runs the TLS and
+# confidential-mode tests that assert the crypto provider reports FIPS.
+
+name: Verify FIPS Build
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - 'lib/runtime/**'
+      - 'lib/llm/**'
+      - '.github/workflows/verify-fips-build.yml'
+      - '.github/actions/setup-rust-ci/**'
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - 'lib/runtime/**'
+      - 'lib/llm/**'
+      - '.github/workflows/verify-fips-build.yml'
+      - '.github/actions/setup-rust-ci/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fips-tests:
+    name: FIPS build tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Install FIPS module build tools
+        # aws-lc-fips-sys builds the validated module from source with CMake and Go.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake golang-go nasm clang libclang-dev
+          cmake --version
+          go version
+          clang --version
+      - name: Set up Rust CI
+        uses: ./.github/actions/setup-rust-ci
+      - name: Verify the validated module is in the dependency graph
+        run: cargo tree --locked -p dynamo-runtime --features fips -e normal -i aws-lc-fips-sys
+      - name: Run dynamo-runtime TLS tests with fips
+        run: cargo test --locked -p dynamo-runtime --features fips --lib tls_utils
+      - name: Run dynamo-llm confidential tests with fips
+        run: cargo test --locked -p dynamo-llm --features fips --lib confidential
+      - name: Require each named FIPS test to run exactly once and pass
+        # A broad filter stays green if a required test is renamed, removed, or
+        # compiled out. Each exact name must run as exactly one passing test.
+        shell: bash
+        run: |
+          set -euo pipefail
+          require_one() {
+            local package="$1" name="$2" log
+            log="$(mktemp)"
+            cargo test --locked -p "$package" --features fips --lib -- --exact "$name" 2>&1 | tee "$log"
+            grep -qx "running 1 test" "$log" || { echo "::error::$name did not run as exactly one test"; exit 1; }
+            grep -qx "test $name ... ok" "$log" || { echo "::error::$name did not pass"; exit 1; }
+            grep -q "^test result: ok\. 1 passed; 0 failed;" "$log" || { echo "::error::$name: unexpected test summary"; exit 1; }
+          }
+          require_one dynamo-runtime tls_utils::tests::fips_build_links_a_validated_provider
+          require_one dynamo-runtime tls_utils::tests::fips_build_refuses_plaintext_and_insecure_with_runtime_flags_off
+          require_one dynamo-llm confidential::attestation::tests::fips_build_bundle_reports_a_validated_module_without_a_dev_override

@@ -66,9 +66,30 @@ impl TlsPolicy {
         }
     }
 
-    /// True when only TLS 1.3 may be negotiated.
+    /// True when the protected transport policy applies: only TLS 1.3, no
+    /// plaintext acceptor, and no insecure certificate verification. A `fips`
+    /// build always applies it, whatever the runtime flags say.
     pub fn tls13_only(&self) -> bool {
-        self.fips_mode || self.confidential_mode
+        cfg!(feature = "fips") || self.fips_mode || self.confidential_mode
+    }
+
+    /// True when a completed rustls config must report `fips()`.
+    fn requires_fips_config(&self) -> bool {
+        cfg!(feature = "fips") || (self.fips_mode && !self.allow_unvalidated_dev)
+    }
+
+    /// Fail closed when a completed `kind` config does not report FIPS but must.
+    fn check_config(&self, config_is_fips: bool, kind: &str) -> Result<()> {
+        Self::check_config_fips(self.requires_fips_config(), config_is_fips, kind)
+    }
+
+    fn check_config_fips(required: bool, config_is_fips: bool, kind: &str) -> Result<()> {
+        if required && !config_is_fips {
+            anyhow::bail!(
+                "the completed TLS {kind} config does not report FIPS 140-3 mode; refusing to use it"
+            );
+        }
+        Ok(())
     }
 
     /// The protocol versions a config built under this policy offers.
@@ -214,6 +235,7 @@ pub fn server_tls_config_with_options(options: ServerTlsOptions<'_>) -> Result<S
     } else {
         builder.with_no_client_auth().with_cert_resolver(resolver)
     };
+    options.policy.check_config(config.fips(), "server")?;
 
     Ok(config)
 }
@@ -276,8 +298,9 @@ pub fn server_tls_acceptor_config(
     server_tls_acceptor_config_with_policy(plane, cert, key, client_ca, TlsPolicy::from_env())
 }
 
-/// [`server_tls_acceptor_config`] with an explicit [`TlsPolicy`]. In FIPS or
-/// confidential mode there is no plaintext case: a missing cert/key is an error.
+/// [`server_tls_acceptor_config`] with an explicit [`TlsPolicy`]. In a `fips`
+/// build, FIPS mode, or confidential mode there is no plaintext case: a missing
+/// cert/key is an error.
 pub fn server_tls_acceptor_config_with_policy(
     plane: &str,
     cert: Option<&Path>,
@@ -412,57 +435,50 @@ pub fn client_tls_config_with_policy(
     let provider = crypto_provider();
     policy.check_provider(&provider)?;
 
-    if insecure {
-        tracing::info!("TLS: certificate verification disabled (insecure mode)");
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(policy.protocol_versions())
-            .context("configuring TLS protocol versions")?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier));
-        let config = match (client_cert_path, client_key_path) {
-            (Some(cp), Some(kp)) => {
-                builder.with_client_cert_resolver(Arc::new(ReloadingCertifiedKey::new(cp, kp)?))
-            }
-            _ => builder.with_no_client_auth(),
-        };
-        return Ok(config);
-    }
-
-    let mut root_store = RootCertStore::empty();
-    if let Some(ca_path) = ca_cert_path {
-        let ca_pem = std::fs::read(ca_path)
-            .with_context(|| format!("reading CA cert: {}", ca_path.display()))?;
-        let ca_certs = certs(&mut ca_pem.as_slice())
-            .collect::<Result<Vec<_>, _>>()
-            .context("parsing CA certificate PEM")?;
-        for cert in ca_certs {
-            root_store
-                .add(cert)
-                .context("adding CA certificate to root store")?;
-        }
-        if root_store.is_empty() {
-            anyhow::bail!(
-                "CA certificate store is empty after parsing {}; \
-                 ensure the file contains at least one valid PEM certificate",
-                ca_path.display()
-            );
-        }
-    }
-    // When no CA cert is provided, the root store is empty — the caller must
-    // supply a CA cert or use `insecure = true`. This is intentional: in
-    // cluster deployments, certs are issued by an internal CA and system roots
-    // are not relevant.
-
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(policy.protocol_versions())
-        .context("configuring TLS protocol versions")?
-        .with_root_certificates(root_store);
+        .context("configuring TLS protocol versions")?;
+
+    let builder = if insecure {
+        tracing::info!("TLS: certificate verification disabled (insecure mode)");
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+    } else {
+        let mut root_store = RootCertStore::empty();
+        if let Some(ca_path) = ca_cert_path {
+            let ca_pem = std::fs::read(ca_path)
+                .with_context(|| format!("reading CA cert: {}", ca_path.display()))?;
+            let ca_certs = certs(&mut ca_pem.as_slice())
+                .collect::<Result<Vec<_>, _>>()
+                .context("parsing CA certificate PEM")?;
+            for cert in ca_certs {
+                root_store
+                    .add(cert)
+                    .context("adding CA certificate to root store")?;
+            }
+            if root_store.is_empty() {
+                anyhow::bail!(
+                    "CA certificate store is empty after parsing {}; \
+                     ensure the file contains at least one valid PEM certificate",
+                    ca_path.display()
+                );
+            }
+        }
+        // When no CA cert is provided, the root store is empty — the caller must
+        // supply a CA cert or use `insecure = true`. This is intentional: in
+        // cluster deployments, certs are issued by an internal CA and system roots
+        // are not relevant.
+        builder.with_root_certificates(root_store)
+    };
+
     let config = match (client_cert_path, client_key_path) {
         (Some(cp), Some(kp)) => {
             builder.with_client_cert_resolver(Arc::new(ReloadingCertifiedKey::new(cp, kp)?))
         }
         _ => builder.with_no_client_auth(),
     };
+    policy.check_config(config.fips(), "client")?;
 
     Ok(config)
 }
@@ -960,6 +976,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn client_config_insecure() {
         client_tls_config(None, true, None, None).unwrap();
@@ -984,6 +1001,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn client_config_mtls_insecure() {
         // Client identity is also honored in insecure (no server verification) mode.
@@ -1097,10 +1115,83 @@ mod tests {
         allow_unvalidated_dev: true,
     };
 
+    #[cfg(not(feature = "fips"))]
     #[test]
-    fn tls_policy_versions() {
+    fn default_policy_offers_tls12_outside_a_fips_build() {
         assert!(!TlsPolicy::default().tls13_only());
         assert_eq!(TlsPolicy::default().protocol_versions().len(), 2);
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_build_default_policy_is_tls13_only() {
+        let policy = TlsPolicy::default();
+        assert!(policy.tls13_only());
+        let versions = policy.protocol_versions();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, rustls::ProtocolVersion::TLSv1_3);
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_build_refuses_plaintext_and_insecure_with_runtime_flags_off() {
+        let policy = TlsPolicy::default();
+        assert!(!policy.fips_mode && !policy.confidential_mode);
+
+        let err = server_tls_acceptor_config_with_policy("test plane", None, None, None, policy)
+            .unwrap_err();
+        assert!(err.to_string().contains("plaintext"), "{err}");
+
+        let err = client_tls_config_with_policy(None, true, None, None, policy).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insecure TLS certificate verification is forbidden"),
+            "{err}"
+        );
+        let (cert, key) = test_certs::self_signed_pair();
+        let err =
+            client_tls_config_with_policy(None, true, Some(cert.path()), Some(key.path()), policy)
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insecure TLS certificate verification is forbidden"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn completed_config_fips_check_fails_closed() {
+        // (required, config_is_fips) -> ok?
+        let cases = [
+            ((true, true), true),
+            ((true, false), false),
+            ((false, true), true),
+            ((false, false), true),
+        ];
+        for ((required, config_is_fips), ok) in cases {
+            let result = TlsPolicy::check_config_fips(required, config_is_fips, "server");
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "required={required} config_is_fips={config_is_fips}: {result:?}"
+            );
+        }
+        let strict = TlsPolicy {
+            fips_mode: true,
+            confidential_mode: false,
+            allow_unvalidated_dev: false,
+        };
+        assert!(strict.requires_fips_config());
+        assert_eq!(FIPS_DEV.requires_fips_config(), cfg!(feature = "fips"));
+        assert_eq!(CONFIDENTIAL.requires_fips_config(), cfg!(feature = "fips"));
+        assert_eq!(
+            TlsPolicy::default().requires_fips_config(),
+            cfg!(feature = "fips")
+        );
+    }
+
+    #[test]
+    fn tls_policy_versions() {
         for policy in [CONFIDENTIAL, FIPS_DEV] {
             assert!(policy.tls13_only());
             let versions = policy.protocol_versions();
@@ -1159,6 +1250,39 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_build_links_a_validated_provider() {
+        let provider = crypto_provider();
+        assert!(
+            provider.fips(),
+            "a `fips` build must link the FIPS 140-3 validated AWS-LC module"
+        );
+        let strict = TlsPolicy {
+            fips_mode: true,
+            confidential_mode: true,
+            allow_unvalidated_dev: false,
+        };
+        let result = strict.check_provider(&provider);
+        assert!(result.is_ok(), "{result:?}");
+
+        let (resolver, ca) = in_memory_resolver();
+        let server = server_tls_config_with_options(ServerTlsOptions {
+            cert_source: ServerCertSource::Resolver(resolver),
+            client_ca_cert_path: None,
+            policy: strict,
+        })
+        .unwrap();
+        let client =
+            client_tls_config_with_policy(Some(ca.path()), false, None, None, strict).unwrap();
+        assert!(server.fips(), "the completed ServerConfig must report FIPS");
+        assert!(client.fips(), "the completed ClientConfig must report FIPS");
+        assert_eq!(
+            handshake(server, client).unwrap(),
+            rustls::ProtocolVersion::TLSv1_3
+        );
+    }
+
     #[test]
     fn in_memory_resolver_serves_tls13() {
         let (resolver, ca) = in_memory_resolver();
@@ -1194,6 +1318,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn default_policy_still_accepts_tls12_clients() {
         let (resolver, ca) = in_memory_resolver();
@@ -1211,17 +1336,45 @@ mod tests {
 
     #[test]
     fn confidential_client_policy_offers_only_tls13() {
-        let (cert, _key) = test_certs::self_signed_pair();
+        // The client trusts the CA of the TLS 1.2 server, so only the protocol
+        // version can make the handshake fail.
+        let (resolver, ca) = in_memory_resolver();
+        let tls12_server = || {
+            ServerConfig::builder_with_provider(crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(resolver.clone())
+        };
+
+        #[cfg(not(feature = "fips"))]
+        {
+            let permissive = client_tls_config_with_policy(
+                Some(ca.path()),
+                false,
+                None,
+                None,
+                TlsPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                handshake(tls12_server(), permissive).unwrap(),
+                rustls::ProtocolVersion::TLSv1_2,
+                "the TLS 1.2 fixture must complete with a permissive client"
+            );
+        }
+
         let client =
-            client_tls_config_with_policy(Some(cert.path()), false, None, None, CONFIDENTIAL)
+            client_tls_config_with_policy(Some(ca.path()), false, None, None, CONFIDENTIAL)
                 .unwrap();
-        let (resolver, _ca) = in_memory_resolver();
-        let tls12_server = ServerConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS12])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
-        assert!(handshake(tls12_server, client).is_err());
+        let err = handshake(tls12_server(), client).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled)
+            ),
+            "expected a protocol-version failure, got {err:?}"
+        );
     }
 
     #[test]
@@ -1234,6 +1387,7 @@ mod tests {
                 "{policy:?}: {err}"
             );
         }
+        #[cfg(not(feature = "fips"))]
         assert!(
             client_tls_config_with_policy(None, true, None, None, TlsPolicy::default()).is_ok()
         );
@@ -1258,6 +1412,7 @@ mod tests {
             .unwrap();
             assert!(config.is_some(), "{policy:?}");
         }
+        #[cfg(not(feature = "fips"))]
         assert!(
             server_tls_acceptor_config_with_policy(
                 "test plane",
