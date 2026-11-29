@@ -110,12 +110,12 @@ ARG VLLM_OMNI_REF={{ context.vllm[device_key].get("vllm_omni_ref", context.vllm.
 {% if framework in ["vllm", "sglang"] -%}
 # ModelExpress Python client for model loading (optional)
 ARG MODELEXPRESS_VERSION={{ context[framework].modelexpress_version }}
-{%- endif -%}
+{% endif %}
 
 {% if make_efa == true %}
 ARG EFA_VERSION={{ context.dynamo.efa_version }}
 ARG EFA_BASE_IMAGE={{ "runtime" if target=="runtime" else "dev" }}
-{%- endif -%}
+{% endif %}
 
 # Air-gap / private registry overrides (defaults = public registries)
 ARG REGISTRY_NVCR={{ context.registries.nvcr_io }}
