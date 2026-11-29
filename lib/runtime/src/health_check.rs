@@ -1,22 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::component::{Client, Component, Endpoint, Instance};
+use crate::DistributedRuntime;
 use crate::config::HealthStatus;
-use crate::pipeline::PushRouter;
-use crate::pipeline::{AsyncEngine, Context, ManyOut, SingleIn};
-use crate::protocols::annotated::Annotated;
+use crate::engine::AsyncEngine;
+use crate::pipeline::SingleIn;
 use crate::protocols::maybe_error::MaybeError;
-use crate::{DistributedRuntime, SystemHealth};
 use futures::StreamExt;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
+
+/// Longest a canary waits for its response, however many forward passes the
+/// engine completes meanwhile. It bounds a stall after the forward pass, where
+/// passes continue but nothing is answered. Longer than any expected prefill.
+const CANARY_MAX_WAIT: Duration = Duration::from_secs(600);
 
 /// Configuration for health check behavior
 pub struct HealthCheckConfig {
@@ -37,17 +38,10 @@ impl Default for HealthCheckConfig {
     }
 }
 
-// Type alias for the router cache to improve readability
-// Maps endpoint subject -> router and payload
-type RouterCache =
-    Arc<Mutex<HashMap<String, Arc<PushRouter<serde_json::Value, Annotated<serde_json::Value>>>>>>;
-
 /// Health check manager that monitors endpoint health
 pub struct HealthCheckManager {
     drt: DistributedRuntime,
     config: HealthCheckConfig,
-    /// Cache of PushRouters and payloads for each endpoint
-    router_cache: RouterCache,
     /// Track per-endpoint health check tasks
     /// Maps: endpoint_subject -> task_handle
     endpoint_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -58,43 +52,8 @@ impl HealthCheckManager {
         Self {
             drt,
             config,
-            router_cache: Arc::new(Mutex::new(HashMap::new())),
             endpoint_tasks: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    /// Get or create a PushRouter for an endpoint
-    async fn get_or_create_router(
-        &self,
-        cache_key: &str,
-        endpoint: Endpoint,
-    ) -> anyhow::Result<Arc<PushRouter<serde_json::Value, Annotated<serde_json::Value>>>> {
-        let cache_key = cache_key.to_string();
-
-        // Check cache first
-        {
-            let cache = self.router_cache.lock();
-            if let Some(router) = cache.get(&cache_key) {
-                return Ok(router.clone());
-            }
-        }
-
-        // Create a client that discovers instances dynamically for this endpoint
-        let client = Client::new(endpoint).await?;
-
-        // Create PushRouter - it will use direct routing when we call direct()
-        let router: Arc<PushRouter<serde_json::Value, Annotated<serde_json::Value>>> = Arc::new(
-            PushRouter::from_client(
-                client,
-                crate::pipeline::RouterMode::RoundRobin, // Default mode, we'll use direct() explicitly
-            )
-            .await?,
-        );
-
-        // Cache it
-        self.router_cache.lock().insert(cache_key, router.clone());
-
-        Ok(router)
     }
 
     /// Start the health check manager by spawning per-endpoint monitoring tasks
@@ -135,15 +94,30 @@ impl HealthCheckManager {
             .lock()
             .get_endpoint_health_check_notifier(&endpoint_subject)
             .expect("Notifier should exist for registered endpoint");
+        let progress = self
+            .drt
+            .system_health()
+            .lock()
+            .get_endpoint_progress_notifier(&endpoint_subject)
+            .expect("Notifier should exist for registered endpoint");
 
         let task = tokio::spawn(async move {
             let endpoint_subject = endpoint_subject_clone;
             info!("Health check task started for: {}", endpoint_subject);
 
+            // The last canary sent. It can outlive the canary wait: behind a long
+            // request it keeps waiting while the engine makes progress.
+            let mut canary: Option<JoinHandle<()>> = None;
+
             loop {
                 // Wait for either timeout or activity notification
                 tokio::select! {
                     _ = tokio::time::sleep(canary_wait) => {
+                        if canary.as_ref().is_some_and(|canary| !canary.is_finished()) {
+                            // Don't queue another canary behind the one still waiting.
+                            continue;
+                        }
+
                         // Timeout - send health check for this specific endpoint
                         debug!("Canary timer expired for {}, sending health check", endpoint_subject);
 
@@ -151,8 +125,9 @@ impl HealthCheckManager {
                         let target = manager.drt.system_health().lock().get_health_check_target(&endpoint_subject);
 
                         if let Some(target) = target {
-                            if let Err(e) = manager.send_health_check_request(&endpoint_subject, &target.payload).await {
-                                error!("Failed to send health check for {}: {}", endpoint_subject, e);
+                            match manager.send_health_check_request(&endpoint_subject, &target.payload, progress.clone()) {
+                                Ok(sent) => canary = Some(sent),
+                                Err(e) => error!("Failed to send health check for {}: {}", endpoint_subject, e),
                             }
                         } else {
                             // This should never happen - targets are registered at startup and never removed
@@ -165,9 +140,15 @@ impl HealthCheckManager {
                     }
 
                     _ = notifier.notified() => {
-                        // Activity detected - reset timer for this endpoint only
+                        // Activity detected - reset timer for this endpoint only.
+                        // A notification marks a non-error response chunk or clean
+                        // stream completion, even for an empty stream. Neither path
+                        // requires a successful publish.
                         debug!("Activity detected for {}, resetting health check timer", endpoint_subject);
-                        // Loop continues, timer resets
+                        manager.drt.system_health().lock().set_endpoint_health_status(
+                            &endpoint_subject,
+                            crate::config::HealthStatus::Ready,
+                        );
                     }
                 }
             }
@@ -237,87 +218,46 @@ impl HealthCheckManager {
         Ok(())
     }
 
-    /// Send a health check request through AsyncEngine
-    async fn send_health_check_request(
+    /// Send a health check request via the local endpoint registry (in-process).
+    /// Returns the task that waits for the response and records the result.
+    fn send_health_check_request(
         &self,
         endpoint_subject: &str,
         payload: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        let target = self
-            .drt
-            .system_health()
-            .lock()
-            .get_health_check_target(endpoint_subject)
-            .ok_or_else(|| {
-                anyhow::anyhow!("No health check target found for {}", endpoint_subject)
-            })?;
-
+        progress: Arc<tokio::sync::Notify>,
+    ) -> anyhow::Result<JoinHandle<()>> {
         debug!(
-            "Sending health check to {} (instance_id: {})",
-            endpoint_subject, target.instance.instance_id
+            "Sending health check to {} via local registry",
+            endpoint_subject
         );
 
-        // Create the Endpoint directly from the Instance info
-        let namespace = self.drt.namespace(&target.instance.namespace)?;
-        let component = namespace.component(&target.instance.component)?;
-        let endpoint = component.endpoint(&target.instance.endpoint);
-
-        // Get or create router for this endpoint
-        let router = self
-            .get_or_create_router(endpoint_subject, endpoint)
-            .await?;
-
-        // Wait for watch stream to discover instances before checking
-        // This ensures the router's client has populated its instance list
-        // from etcd before we attempt to send the health check request.
-        // Without this, the first health check can fail due to a race condition
-        // where the watch stream hasn't completed its initial discovery yet.
-        match tokio::time::timeout(
-            Duration::from_secs(10), // 10 second timeout for discovery
-            router.client.wait_for_instances(),
-        )
-        .await
-        {
-            Ok(Ok(instances)) => {
-                debug!(
-                    "Health check for {}: watch stream ready, found {} instance(s)",
-                    endpoint_subject,
-                    instances.len()
-                );
-            }
-            Ok(Err(e)) => {
-                return Err(anyhow::anyhow!(
-                    "Failed to discover instances for {} during health check: {}",
-                    endpoint_subject,
-                    e
-                ));
-            }
-            Err(_) => {
-                return Err(anyhow::anyhow!(
-                    "Timeout waiting for instance discovery for {} during health check",
+        let engine = self
+            .drt
+            .local_endpoint_registry()
+            .get(endpoint_subject)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Endpoint '{}' not found in local registry, engine may still be initializing",
                     endpoint_subject
-                ));
-            }
-        }
-
-        // Create the request context
-        let request: SingleIn<serde_json::Value> = Context::new(payload.clone());
+                )
+            })?;
 
         // Clone what we need for the spawned task
         let system_health = self.drt.system_health().clone();
         let endpoint_subject_owned = endpoint_subject.to_string();
-        let instance_id = target.instance.instance_id;
+        let payload = payload.clone();
         let timeout = self.config.request_timeout;
+        let max_wait = CANARY_MAX_WAIT.max(timeout);
 
         // Spawn task to send health check and wait for response
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(timeout, async {
-                // Call direct() on the PushRouter to target specific instance
-                match router.direct(request, instance_id).await {
+        let canary = tokio::spawn(async move {
+            let result = timeout_unless_progress(timeout, max_wait, &progress, async {
+                let request = SingleIn::new(payload);
+                match engine.generate(request).await {
                     Ok(mut response_stream) => {
-                        // Get the first response to verify endpoint is alive
+                        // Get the first response to verify endpoint is alive.
+                        // Check for errors
                         let is_healthy = if let Some(response) = response_stream.next().await {
-                            // Check if response indicates an error
                             if let Some(error) = response.err() {
                                 warn!(
                                     "Health check error response from {}: {:?}",
@@ -366,7 +306,7 @@ impl HealthCheckManager {
             .await;
 
             // Handle timeout
-            if result.is_err() {
+            if result.is_none() {
                 warn!("Health check timeout for {}", endpoint_subject_owned);
                 system_health
                     .lock()
@@ -376,7 +316,33 @@ impl HealthCheckManager {
             debug!("Health check completed for {}", endpoint_subject_owned);
         });
 
-        Ok(())
+        Ok(canary)
+    }
+}
+
+/// Wait for `check`, giving up once `timeout` passes with neither a result nor
+/// engine progress, or after `max_wait` in total.
+///
+/// A canary sent during a long prefill is not answered until the prefill ends,
+/// so it keeps waiting while the engine completes forward passes. It still
+/// fails `timeout` after the passes stop.
+async fn timeout_unless_progress<T>(
+    timeout: Duration,
+    max_wait: Duration,
+    progress: &tokio::sync::Notify,
+    check: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(check);
+    let deadline = tokio::time::sleep(max_wait);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut check => return Some(output),
+            _ = &mut deadline => return None,
+            _ = progress.notified() => {}
+            _ = tokio::time::sleep(timeout) => return None,
+        }
     }
 }
 
@@ -435,6 +401,429 @@ pub async fn get_health_check_status(
     }))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Notify;
+    use tokio::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_WAIT: Duration = Duration::from_secs(60);
+
+    /// The engine completes a forward pass every 2 s, `passes` times, then stops.
+    fn engine_progress(passes: u32) -> Arc<Notify> {
+        let progress = Arc::new(Notify::new());
+        let engine = progress.clone();
+        tokio::spawn(async move {
+            for _ in 0..passes {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                engine.notify_one();
+            }
+        });
+        progress
+    }
+
+    async fn unanswered(progress: &Notify) -> Duration {
+        let start = Instant::now();
+        let check = std::future::pending::<()>();
+        assert_eq!(
+            timeout_unless_progress(TIMEOUT, MAX_WAIT, progress, check).await,
+            None
+        );
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_without_progress_times_out() {
+        assert_eq!(unanswered(&Notify::new()).await, TIMEOUT);
+    }
+
+    /// A canary queued behind a long prefill is answered when the prefill ends,
+    /// long after the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn check_outlasts_the_timeout_while_the_engine_makes_progress() {
+        let progress = engine_progress(10);
+        let check = async {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            "answered"
+        };
+
+        let result = timeout_unless_progress(TIMEOUT, MAX_WAIT, &progress, check).await;
+
+        assert_eq!(result, Some("answered"));
+    }
+
+    /// A stalled engine is detected `timeout` after its last forward pass.
+    #[tokio::test(start_paused = true)]
+    async fn check_times_out_once_progress_stops() {
+        let progress = engine_progress(10);
+
+        assert_eq!(
+            unanswered(&progress).await,
+            Duration::from_secs(20) + TIMEOUT
+        );
+    }
+
+    /// Passes that never stop do not keep an unanswered canary waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn check_times_out_at_the_cap_despite_progress() {
+        let progress = engine_progress(u32::MAX);
+
+        assert_eq!(unanswered(&progress).await, MAX_WAIT);
+    }
+}
+
+// ============================================================
+// Full pipeline tests: push_handler → notify → HealthCheckManager
+// These tests use the real HealthCheckManager (spawn_endpoint_health_check_task)
+// and the real push_handler pipeline (TwoPartCodec + TCP + engine.generate()).
+// ============================================================
+#[cfg(all(test, feature = "integration"))]
+mod push_handler_notify_tests {
+    use super::*;
+    use crate::component::{Instance, TransportType};
+    use crate::config::HealthStatus;
+    use crate::distributed::distributed_test_utils::create_test_drt_async;
+    use crate::engine::{AsyncEngine, AsyncEngineContextProvider};
+    use crate::local_endpoint_registry::LocalAsyncEngine;
+    use crate::pipeline::network::codec::{TwoPartCodec, TwoPartMessage};
+    use crate::pipeline::network::{
+        ConnectionInfo, Ingress, PushWorkHandler, quic_response::QuicResponseServer,
+    };
+    use crate::pipeline::{ManyOut, ResponseStream, SingleIn};
+    use crate::protocols::annotated::Annotated;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    type TestRequest = serde_json::Value;
+    type TestResponse = Annotated<serde_json::Value>;
+
+    /// A mock engine that streams a configurable sequence of success/error chunks.
+    /// Used both as the push_handler pipeline engine and registered in
+    /// the local endpoint registry for health check requests.
+    struct MockStreamingEngine {
+        num_chunks: usize,
+        /// If set, chunks at these indices will be error responses.
+        error_indices: Vec<usize>,
+    }
+
+    impl MockStreamingEngine {
+        fn success(num_chunks: usize) -> Arc<Self> {
+            Arc::new(Self {
+                num_chunks,
+                error_indices: vec![],
+            })
+        }
+
+        fn all_errors(num_chunks: usize) -> Arc<Self> {
+            Arc::new(Self {
+                num_chunks,
+                error_indices: (0..num_chunks).collect(),
+            })
+        }
+
+        fn with_error_at(num_chunks: usize, error_indices: Vec<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                num_chunks,
+                error_indices,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<TestRequest>, ManyOut<TestResponse>, anyhow::Error>
+        for MockStreamingEngine
+    {
+        async fn generate(
+            &self,
+            input: SingleIn<TestRequest>,
+        ) -> anyhow::Result<ManyOut<TestResponse>> {
+            let (_data, ctx) = input.into_parts();
+            let chunks: Vec<TestResponse> = (0..self.num_chunks)
+                .map(|i| {
+                    if self.error_indices.contains(&i) {
+                        Annotated::from_error(format!("mock error at chunk {i}"))
+                    } else {
+                        Annotated::from_data(serde_json::json!({"token": i}))
+                    }
+                })
+                .collect();
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(chunks)),
+                ctx.context(),
+            ))
+        }
+    }
+
+    /// Encodes a request as a TwoPartCodec payload with the given connection info.
+    fn encode_request(
+        request_id: &str,
+        connection_info: ConnectionInfo,
+        request_body: &serde_json::Value,
+    ) -> Bytes {
+        let control = serde_json::json!({
+            "id": request_id,
+            "request_type": "single_in",
+            "response_type": "many_out",
+            "connection_info": connection_info,
+        });
+        let header = serde_json::to_vec(&control).unwrap();
+        let data = serde_json::to_vec(request_body).unwrap();
+        let msg = TwoPartMessage::new(Bytes::from(header), Bytes::from(data));
+        TwoPartCodec::default().encode_message(msg).unwrap()
+    }
+
+    /// Sets up a QUIC server and registers a response stream for push_handler
+    /// to connect back to.
+    async fn setup_quic_receiver(
+        request_id: &str,
+    ) -> (
+        Arc<QuicResponseServer>,
+        ConnectionInfo,
+        crate::pipeline::network::StreamProvider<crate::pipeline::network::StreamReceiver>,
+    ) {
+        let shutdown = crate::CancellationToken::new();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let server = QuicResponseServer::new(address, address, shutdown).unwrap();
+        let context = crate::pipeline::Context::with_id_and_metadata(
+            (),
+            request_id.to_string(),
+            Default::default(),
+        );
+        let registered = server.register_response(context.context());
+        let (connection_info, provider) = registered.into_parts();
+
+        (server, connection_info, provider)
+    }
+
+    /// Registers an endpoint in the DRT with the given engine in local registry.
+    /// Returns the notifier that the real HealthCheckManager will listen on.
+    fn register_endpoint(
+        drt: &crate::DistributedRuntime,
+        endpoint_name: &str,
+        local_engine: LocalAsyncEngine,
+    ) -> Arc<tokio::sync::Notify> {
+        let payload = serde_json::json!({
+            "prompt": "health",
+            "_health_check": true
+        });
+        drt.system_health().lock().register_health_check_target(
+            endpoint_name,
+            Instance {
+                component: "test_component".to_string(),
+                endpoint: endpoint_name.to_string(),
+                namespace: "test_namespace".to_string(),
+                instance_id: 0,
+                transport: TransportType::Nats(endpoint_name.to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            },
+            payload,
+        );
+
+        drt.local_endpoint_registry()
+            .register(endpoint_name.to_string(), local_engine);
+
+        drt.system_health()
+            .lock()
+            .get_endpoint_health_check_notifier(endpoint_name)
+            .expect("Notifier should exist for registered endpoint")
+    }
+
+    /// Helper: send a request through the ingress pipeline.
+    async fn send_request(ingress: &Ingress<SingleIn<TestRequest>, ManyOut<TestResponse>>) {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (_server, connection_info, _provider) = setup_quic_receiver(&request_id).await;
+        let payload = encode_request(
+            &request_id,
+            connection_info,
+            &serde_json::json!({"prompt": "test"}),
+        );
+        let result = ingress.handle_payload(payload, Some(request_id)).await;
+        assert!(result.is_ok(), "handle_payload should succeed");
+    }
+
+    /// Helper: assert endpoint health status.
+    fn assert_status(
+        drt: &crate::DistributedRuntime,
+        endpoint_name: &str,
+        expected: HealthStatus,
+        msg: &str,
+    ) {
+        let status = drt
+            .system_health()
+            .lock()
+            .get_endpoint_health_status(endpoint_name);
+        assert_eq!(status, Some(expected), "{msg}");
+    }
+
+    /// Helper: create ingress pipeline with given engine and notifier.
+    fn create_ingress(
+        _drt: &crate::DistributedRuntime,
+        engine: Arc<MockStreamingEngine>,
+        notifier: Arc<tokio::sync::Notify>,
+    ) -> Arc<Ingress<SingleIn<TestRequest>, ManyOut<TestResponse>>> {
+        let ingress =
+            Ingress::<SingleIn<TestRequest>, ManyOut<TestResponse>>::for_engine(engine).unwrap();
+        ingress
+            .set_endpoint_health_check_notifier(notifier)
+            .unwrap();
+        ingress
+            .set_quic_response_client_pool(
+                crate::pipeline::network::quic_response::process_client_pool_from_env().unwrap(),
+            )
+            .unwrap();
+        ingress
+    }
+
+    /// Helper: start HealthCheckManager with given canary wait.
+    async fn start_manager(drt: &crate::DistributedRuntime, canary_wait_ms: u64) {
+        let config = HealthCheckConfig {
+            canary_wait_time: Duration::from_millis(canary_wait_ms),
+            request_timeout: Duration::from_secs(1),
+        };
+        let manager = Arc::new(HealthCheckManager::new(drt.clone(), config));
+        manager.start().await.unwrap();
+    }
+
+    // =================================================================
+    // Test 1: Successful streaming → notification → Ready
+    // Canary engine returns errors, so Ready can only come from notify.
+    // =================================================================
+    #[tokio::test]
+    async fn test_successful_streaming_sets_ready() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.successful_streaming";
+
+        let notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::all_errors(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        let ingress = create_ingress(&drt, MockStreamingEngine::success(5), notifier);
+        start_manager(&drt, 500).await;
+
+        send_request(&ingress).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Ready can only come from notification (canary engine errors)
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "successful streaming should set Ready via notification path",
+        );
+    }
+
+    // =================================================================
+    // Test 2: Idle engine → canary fires → successful health check → Ready
+    // =================================================================
+    #[tokio::test]
+    async fn test_canary_fires_on_idle_engine() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.canary_idle";
+
+        let _notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::success(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        start_manager(&drt, 50).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // No requests sent — canary fired and succeeded
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "canary should fire and set Ready on idle engine",
+        );
+    }
+
+    // =================================================================
+    // Test 3: Error streaming → no notification → canary errors → NotReady
+    // =================================================================
+    #[tokio::test]
+    async fn test_error_streaming_stays_not_ready() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.error_streaming";
+
+        let notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::all_errors(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        // Pipeline streams only errors — no notifications sent
+        let ingress = create_ingress(&drt, MockStreamingEngine::all_errors(3), notifier);
+        start_manager(&drt, 50).await;
+
+        send_request(&ingress).await;
+        // Wait for canary to fire (50ms wait + margin)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Error streaming didn't notify, canary fired but engine also errored
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::NotReady,
+            "error streaming should not notify, canary also errors — stays NotReady",
+        );
+    }
+
+    // =================================================================
+    // Test 4: Idle engine → canary fires → failing health check → NotReady
+    // =================================================================
+    #[tokio::test]
+    async fn test_idle_engine_with_failing_canary() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.canary_fails";
+
+        let _notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::all_errors(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        start_manager(&drt, 50).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // No requests sent, canary fired but engine returned error
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::NotReady,
+            "canary fired but engine errored, status stays NotReady",
+        );
+    }
+
+    // =================================================================
+    // Test 5: Mixed streaming (success + trailing error) → Ready
+    // Successful chunks notify before the error, so status becomes Ready.
+    // Canary engine errors, proving Ready came from notification path.
+    // =================================================================
+    #[tokio::test]
+    async fn test_mixed_streaming_sets_ready() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.mixed_streaming";
+
+        let notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::all_errors(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        // 5 chunks: 4 success + error at index 4
+        let ingress = create_ingress(
+            &drt,
+            MockStreamingEngine::with_error_at(5, vec![4]),
+            notifier,
+        );
+        start_manager(&drt, 500).await;
+
+        send_request(&ingress).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Successful chunks notified before the error chunk
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "successful chunks should set Ready despite trailing error",
+        );
+    }
+}
+
 // ===============================
 // Integration Tests (require DRT)
 // ===============================
@@ -481,6 +870,8 @@ mod integration_tests {
                 namespace: "test_namespace".to_string(),
                 instance_id: 12345,
                 transport: crate::component::TransportType::Nats(endpoint.to_string()),
+                device_type: None,
+                request_plane_codec: None,
             },
             payload.clone(),
         );
@@ -516,6 +907,8 @@ mod integration_tests {
                     namespace: "test_namespace".to_string(),
                     instance_id: i,
                     transport: crate::component::TransportType::Nats(endpoint.clone()),
+                    device_type: None,
+                    request_plane_codec: None,
                 },
                 payload,
             );
@@ -559,6 +952,8 @@ mod integration_tests {
                 namespace: "test_namespace".to_string(),
                 instance_id: 999,
                 transport: crate::component::TransportType::Nats(endpoint.to_string()),
+                device_type: None,
+                request_plane_codec: None,
             },
             payload.clone(),
         );

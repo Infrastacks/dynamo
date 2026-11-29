@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import argparse
-from typing import Self
+
+# Keep Self aligned with the typing_extensions helpers used across Dynamo.
+from typing_extensions import Self
 
 
 class ConfigBase:

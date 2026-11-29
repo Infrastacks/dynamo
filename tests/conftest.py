@@ -12,18 +12,104 @@ from typing import Generator, Optional
 import pytest
 from filelock import FileLock
 
-from tests.utils.constants import TEST_MODELS, DefaultPort
+from tests.hf_cache import (
+    _apply_models_dir_env,
+    _disable_offline_with_mistral_patch,
+    _enable_offline_with_mistral_patch,
+    _restore_models_dir_env,
+)
+from tests.utils.collection_env_guard import (
+    collection_env_guard_disabled,
+    diff_collection_env,
+    format_collection_env_changes,
+    snapshot_collection_env,
+)
+from tests.utils.constants import TEST_MODELS, DynamoPortRange
 from tests.utils.managed_process import ManagedProcess
+from tests.utils.output_paths import resolve_test_output_path
 from tests.utils.port_utils import (
     ServicePorts,
+    allocate_contiguous_ports,
     allocate_port,
     allocate_ports,
     deallocate_port,
     deallocate_ports,
 )
-from tests.utils.test_output import resolve_test_output_path
 
 _logger = logging.getLogger(__name__)
+
+
+# Typed stash keys for GPU-parallel config (avoids setting unknown attrs on Config)
+_gpu_parallel_gpus_key: pytest.StashKey[list[dict]] = pytest.StashKey()
+_gpu_indices_key: pytest.StashKey[list[int] | None] = pytest.StashKey()
+_gpu_slots_key: pytest.StashKey[int | None] = pytest.StashKey()
+_collection_env_snapshot_key: pytest.StashKey[dict[str, str]] = pytest.StashKey()
+# Controller-side accumulator for collection-env changes reported by xdist workers.
+_collection_env_changes_key: pytest.StashKey[dict] = pytest.StashKey()
+
+_GPU_PARALLEL_DOWNLOADS_READY_ENV = "DYNAMO_GPU_PARALLEL_DOWNLOADS_READY"
+
+
+def _is_xdist_worker(config: pytest.Config) -> bool:
+    return hasattr(config, "workerinput")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    if not collection_env_guard_disabled():
+        session.config.stash[_collection_env_snapshot_key] = snapshot_collection_env()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session: pytest.Session) -> None:
+    # Gate solely on snapshot presence (taken at session start). Re-reading the
+    # disable flag here would let an import-time mutation switch the guard off
+    # mid-run and mask other mutations.
+    before = session.config.stash.get(_collection_env_snapshot_key, None)
+    if before is None:
+        return
+    changes = diff_collection_env(before)
+    if not changes:
+        return
+    # Under xdist the import (and therefore the mutation) happens on the worker,
+    # not the controller. Raising here crashes the worker after collection, which
+    # xdist surfaces as an opaque INTERNALERROR ("assert not crashitem") instead
+    # of our message. Report changes back to the controller via workeroutput and
+    # let it fail the session cleanly in pytest_sessionfinish.
+    if _is_xdist_worker(session.config):
+        session.config.workeroutput["collection_env_changes"] = changes
+    else:
+        raise pytest.UsageError(format_collection_env_changes(changes))
+
+
+# optionalhook: pytest_testnodedown is an xdist-provided hookspec. Mark it
+# optional so collection does not raise PluginValidationError in environments
+# without pytest-xdist installed (e.g. the pre-commit marker-report hook).
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error) -> None:
+    # Controller side: gather each xdist worker's reported collection-env changes
+    # as it shuts down (node.workeroutput is the worker's workeroutput dict).
+    changes = (getattr(node, "workeroutput", {}) or {}).get("collection_env_changes")
+    if changes:
+        node.config.stash.setdefault(_collection_env_changes_key, {}).update(changes)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    # Controller side: if any worker reported a collection-time env mutation,
+    # surface it with the readable message and fail the session.
+    if _is_xdist_worker(session.config):
+        return
+    reported = session.config.stash.get(_collection_env_changes_key, None)
+    if not reported:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line("")
+        reporter.write_line(format_collection_env_changes(reported), red=True)
+    # Don't mask a more severe outcome (e.g. real test failures = exit 1).
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.USAGE_ERROR
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -59,7 +145,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--max-vram-gib",
         type=float,
         default=None,
-        help="Skip tests whose @pytest.mark.max_vram_gib(N) exceeds this value (GiB).",
+        help="Only run tests with @pytest.mark.profiled_vram_gib(N) that fit in N GiB. "
+        "Without -n: runs tests sequentially. "
+        "With -n N: runs N tests concurrently as subprocesses with VRAM-aware scheduling. "
+        "With -n auto: calculates max concurrent slots from GPU VRAM / max_vram_gib.",
     )
     parser.addoption(
         "--dry-run",
@@ -67,6 +156,51 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Show which tests would run vs skip based on --max-vram-gib, then exit.",
     )
+    # -------------------------------------------------------------------------
+    # Model cache options
+    # -------------------------------------------------------------------------
+    # NOTE: if you add a new option here, also add it to the forwarding list
+    # in pytest_runtestloop (search for "opt_name, cli_flag" in this file).
+    parser.addoption(
+        "--models-dir",
+        type=str,
+        default=None,
+        help=(
+            "Path to a pre-populated HuggingFace cache (read-only safe). "
+            "Enables HF_HUB_OFFLINE mode and skips predownload fixtures. "
+            "See .ai/pytest-guidelines.md for full details."
+        ),
+    )
+
+
+def pytest_runtest_setup(item):
+    """Add Allure labels and parameters from CI environment."""
+    try:
+        import allure
+    except ImportError:
+        return
+
+    env_params = {
+        "framework": os.environ.get("DYNAMO_TEST_FRAMEWORK"),
+        "platform": os.environ.get("DYNAMO_TEST_PLATFORM"),
+        "test_type": os.environ.get("DYNAMO_TEST_TYPE"),
+    }
+    for name, value in env_params.items():
+        if value:
+            allure.dynamic.parameter(name, value)
+
+    # Labels used by allurerc.mjs plugin filters for the unified dashboard.
+    # Use "dynamo_" prefix to avoid collision with allure-pytest's built-in
+    # "framework" label (which is always set to "pytest").
+    env_labels = {
+        "dynamo_workflow": os.environ.get("DYNAMO_TEST_WORKFLOW"),
+        "dynamo_framework": os.environ.get("DYNAMO_TEST_FRAMEWORK"),
+        "dynamo_platform": os.environ.get("DYNAMO_TEST_PLATFORM"),
+        "dynamo_testType": os.environ.get("DYNAMO_TEST_TYPE"),
+    }
+    for name, value in env_labels.items():
+        if value:
+            allure.dynamic.label(name, value)
 
 
 LOG_FORMAT = "[TEST] %(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -77,6 +211,233 @@ logging.basicConfig(
     format=LOG_FORMAT,
     datefmt=DATE_FORMAT,  # ISO 8601 UTC format
 )
+
+
+# ---------------------------------------------------------------------------
+# GPU-serial and GPU-parallel: VRAM-aware test scheduling
+#
+# Activated only when both --max-vram-gib and -n auto are passed:
+#   pytest --max-vram-gib=48 -n auto -m "gpu_1 and sglang" tests/serve/
+# ---------------------------------------------------------------------------
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Configure session: validate --models-dir and detect GPUs for --max-vram-gib."""
+    # Dual-register custom markers (also declared in pyproject
+    # [tool.pytest.ini_options].markers) so --strict-markers recognizes them
+    # regardless of config-load order. See .ai/pytest-guidelines.md.
+    config.addinivalue_line(
+        "markers",
+        "elastic_ep: marks vLLM elastic expert-parallelism (ePLB) scaling tests "
+        "(scale_elastic_ep over the Ray DP backend)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "token_budget_parity: compares native backend and Dynamo prompt/output "
+        "overflow behavior",
+    )
+    config.addinivalue_line(
+        "markers",
+        "sidecar: marks tests that launch a Dynamo dynamo-*-sidecar binary "
+        "against its native-gRPC engine via lib/sidecar/*/launch/*.sh",
+    )
+    config.addinivalue_line(
+        "markers",
+        "engine_ports: dynamo_dynamic_ports also allocates per-worker engine "
+        "HTTP/gRPC and vLLM KV replay ports, exported as "
+        "DYN_ENGINE_{HTTP,GRPC}_PORT{N} and DYN_VLLM_KV_REPLAY_PORT{N}",
+    )
+    config.addinivalue_line(
+        "markers",
+        "framework_with_efa: marks deployment tests that require an EFA-capable "
+        "cluster and an -efa image",
+    )
+    config.addinivalue_line(
+        "markers",
+        "framework_with_kvcr: marks deployment tests that require a KVCR-capable "
+        "image and multi-host RDMA",
+    )
+
+    models_dir = config.getoption("--models-dir", default=None)
+    if models_dir and not Path(models_dir).is_dir():
+        pytest.exit(
+            f"--models-dir: directory does not exist: {models_dir}",
+            returncode=2,
+        )
+
+    vram_limit = config.getoption("max_vram_gib", default=None)
+    if vram_limit is None:
+        return
+    if config.option.collectonly:
+        return
+    # Delayed: vram_utils requires pynvml, otherwise conftest fails to load
+    # on CPU-only CI runners (e.g. ARM deploy tests) that lack nvidia-ml-py.
+    from tests.utils.pytest_parallel_gpu import _parse_cuda_visible
+    from tests.utils.vram_utils import auto_worker_count, detect_gpus
+
+    gpus = detect_gpus()
+    if gpus:
+        config.stash[_gpu_parallel_gpus_key] = gpus
+
+    # Honour CUDA_VISIBLE_DEVICES to restrict which GPUs the scheduler uses.
+    # NVML always sees all physical GPUs, so we filter here.
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None:
+        config.stash[_gpu_indices_key] = _parse_cuda_visible(cvd, gpus)
+        selected_gpus = [
+            g for g in gpus if g["index"] in config.stash[_gpu_indices_key]
+        ]
+    else:
+        config.stash[_gpu_indices_key] = None  # all GPUs
+        selected_gpus = gpus
+
+    # If -n is set with --max-vram-gib, save the slot count and disable xdist
+    # so our subprocess orchestrator handles parallelism instead.
+    # xdist's pytest_configure(trylast=True) checks _is_distribution_mode()
+    # which reads dist/tx (not numprocesses), so we must also clear dist.
+    numproc = config.getoption("numprocesses", default=None)
+    if numproc is not None and numproc != 0:
+        if isinstance(numproc, str) or numproc == -1:
+            config.stash[_gpu_slots_key] = (
+                auto_worker_count(selected_gpus, vram_limit) if selected_gpus else 1
+            )
+        else:
+            config.stash[_gpu_slots_key] = int(numproc)
+        config.option.numprocesses = 0
+        config.option.dist = "no"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session: pytest.Session) -> bool | None:
+    """Intercept the test loop for GPU-parallel execution.
+
+    When --max-vram-gib and -n are both present, run tests as independent
+    subprocesses via the GPU orchestrator instead of the normal pytest loop.
+    Must run before the default pytest loop (tryfirst) so we can return True
+    to prevent the default sequential execution.
+    """
+    config = session.config
+    num_slots = config.stash.get(_gpu_slots_key, None)
+    vram_limit = config.getoption("max_vram_gib", default=None)
+
+    if num_slots is None or vram_limit is None:
+        return None  # serial execution: let normal pytest handle it
+
+    # Imports related to parallel execution must be delayed. See vram_utils pynvml note in pytest_configure for the full reasons
+    from tests.utils.pytest_parallel_gpu import run_parallel
+    from tests.utils.vram_utils import load_test_meta
+
+    # Collect test IDs from the already-filtered session items
+    test_ids = [item.nodeid for item in session.items]
+    if not test_ids:
+        return True
+
+    meta = load_test_meta()
+    is_stream = config.getoption("capture", default="fd") == "no"
+    gpu_indices = config.stash.get(_gpu_indices_key, None)
+
+    # Forward original CLI args to child pytest subprocesses so they
+    # inherit options like -s, -v, --tb, --durations, --image, etc.
+    extra_args: list[str] = []
+    if is_stream:
+        extra_args.append("-s")
+    verbose = config.getoption("verbose", default=0)
+    if verbose >= 2:
+        extra_args.append("-vv")
+    elif verbose >= 1:
+        extra_args.append("-v")
+    tb_style = config.getoption("tbstyle", default="short")
+    if tb_style and tb_style != "short":
+        extra_args.append(f"--tb={tb_style}")
+    durations = config.getoption("durations", default=None)
+    if durations is not None:
+        extra_args.append(f"--durations={durations}")
+    durations_min = config.getoption("durations_min", default=None)
+    if durations_min is not None:
+        extra_args.append(f"--durations-min={durations_min}")
+    for opt_name, cli_flag in [
+        ("image", "--image"),
+        ("namespace", "--namespace"),
+        ("framework", "--framework"),
+        ("profile", "--profile"),
+    ]:
+        val = config.getoption(opt_name, default=None)
+        if val is not None:
+            extra_args.extend([cli_flag, str(val)])
+    models_dir = config.getoption("--models-dir", default=None)
+    if models_dir is not None:
+        extra_args.extend(["--models-dir", str(models_dir)])
+    if config.getoption("skip_service_restart", default=None):
+        extra_args.append("--skip-service-restart")
+
+    # Forward pytest-cov flags so orchestrator children record coverage.
+    # Without this, profiled GPU tests run under run_gpu_parallel_tests=true
+    # bypass --cov entirely and contribute no .coverage data to the nightly
+    # coverage-report merge. Per-child COVERAGE_FILE (set in run_parallel)
+    # prevents siblings from clobbering each other's session-end output.
+    if config.pluginmanager.get_plugin("_cov") is not None:
+        for src in config.getoption("cov_source", default=None) or []:
+            extra_args.append(f"--cov={src}")
+        for rpt in config.getoption("cov_report", default=None) or []:
+            extra_args.append(f"--cov-report={rpt}")
+
+    # Forward -o cache_dir= so workers don't fall back to <cwd>/.pytest_cache.
+    # In CI cwd=/workspace is read-only for the runner uid, and pyproject's
+    # filterwarnings=["error"] escalates the resulting PytestCacheWarning into
+    # a test failure. Only forward cache_dir when absolute -- pytest's default
+    # ini value is the relative ".pytest_cache", and forwarding it would
+    # needlessly pin every worker to an explicit override outside our CI
+    # scenario.
+    cache_dir = config.getini("cache_dir")
+    if cache_dir and os.path.isabs(str(cache_dir)):
+        extra_args.extend(["-o", f"cache_dir={cache_dir}"])
+    # --basetemp is racy if forwarded directly: pytest rmtrees the given
+    # basetemp at session startup, so concurrent children sharing one root
+    # would wipe each other's temp trees. The orchestrator suffixes a unique
+    # per-test subdir before passing it to each child.
+    raw_basetemp = config.getoption("basetemp", default=None)
+    parent_basetemp = str(raw_basetemp) if raw_basetemp else None
+
+    old_downloads_ready = os.environ.get(_GPU_PARALLEL_DOWNLOADS_READY_ENV)
+    old_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+    downloads_ready = False
+    if models_dir is None and any(
+        "predownload_models" in getattr(item, "fixturenames", ())
+        for item in session.items
+    ):
+        models = getattr(config, "models_to_download", None)
+        model_names = ", ".join(models) if models else "default test models"
+        with FileLock(_download_lock_path):
+            print(f"GPU parallel: pre-downloading models: {model_names}")
+            download_models(model_list=list(models) if models else None)
+        _enable_offline_with_mistral_patch()
+        os.environ[_GPU_PARALLEL_DOWNLOADS_READY_ENV] = "1"
+        downloads_ready = True
+
+    try:
+        rc = run_parallel(
+            test_ids=test_ids,
+            meta=meta,
+            max_vram_gib=vram_limit,
+            num_slots=num_slots,
+            gpu_indices=gpu_indices,
+            extra_pytest_args=extra_args or None,
+            stream=is_stream,
+            parent_basetemp=parent_basetemp,
+        )
+    finally:
+        if downloads_ready:
+            _disable_offline_with_mistral_patch()
+            if old_hf_offline is not None:
+                os.environ["HF_HUB_OFFLINE"] = old_hf_offline
+            if old_downloads_ready is None:
+                os.environ.pop(_GPU_PARALLEL_DOWNLOADS_READY_ENV, None)
+            else:
+                os.environ[_GPU_PARALLEL_DOWNLOADS_READY_ENV] = old_downloads_ready
+
+    if rc != 0:
+        session.testsfailed = 1
+    return True  # we handled the test loop
 
 
 @pytest.fixture()
@@ -103,14 +464,17 @@ def download_models(model_list=None, ignore_weights=False):
 
     Args:
         model_list: List of model IDs to download. If None, downloads TEST_MODELS.
+            An ID written as ``repo_id@revision`` downloads that revision instead
+            of the default branch.
         ignore_weights: If True, skips downloading model weight files. Default is False.
     """
     if model_list is None:
         model_list = TEST_MODELS
 
-    # Check for HF_TOKEN in environment
-    hf_token = os.environ.get("HF_TOKEN", "").strip() or None
-    if hf_token:
+    # Check for HF_TOKEN in environment. snapshot_download() picks it up
+    # automatically via huggingface_hub's token resolution (HF_TOKEN env var →
+    # ~/.cache/huggingface/token), so we don't pass it explicitly.
+    if os.environ.get("HF_TOKEN", "").strip():
         logging.info("HF_TOKEN found in environment")
     else:
         logging.warning(
@@ -128,6 +492,7 @@ def download_models(model_list=None, ignore_weights=False):
 
     failures = []
     for model_id in model_list:
+        repo_id, _, revision = model_id.partition("@")
         logging.info(
             f"Pre-downloading {'model (no weights)' if ignore_weights else 'model'}: {model_id}"
         )
@@ -145,15 +510,15 @@ def download_models(model_list=None, ignore_weights=False):
 
                 # Download everything except weight files
                 snapshot_download(
-                    repo_id=model_id,
-                    token=hf_token,
+                    repo_id=repo_id,
+                    revision=revision or None,
                     ignore_patterns=weight_patterns,
                 )
             else:
                 # Download the full model snapshot (includes all files)
                 snapshot_download(
-                    repo_id=model_id,
-                    token=hf_token,
+                    repo_id=repo_id,
+                    revision=revision or None,
                 )
             logging.info(f"Successfully pre-downloaded: {model_id}")
 
@@ -168,97 +533,57 @@ def download_models(model_list=None, ignore_weights=False):
         )
 
 
-def _enable_offline_with_mistral_patch():
-    """Set HF_HUB_OFFLINE=1 and work around a transformers 4.57.3 regression.
+_download_lock_path = os.path.join(tempfile.gettempdir(), "pytest_model_download.lock")
 
-    transformers 4.57.3 (PR #42389) introduced _patch_mistral_regex which calls
-    huggingface_hub.model_info() unconditionally for every tokenizer load — even
-    non-Mistral models with fully cached weights. This API call fails when
-    HF_HUB_OFFLINE=1.
 
-    Since tests launch TRT-LLM workers as subprocesses that inherit env vars but
-    not in-process monkey-patches, we inject the fix via a sitecustomize.py on
-    PYTHONPATH so every subprocess auto-applies it at startup.
+@pytest.fixture(scope="session", autouse=True)
+def _models_dir_env(pytestconfig):
+    """Set up HF env vars for --models-dir mode. No-op when flag is absent.
 
-    Upstream bug: https://github.com/huggingface/transformers/issues/44843
-
-    TODO: Remove this workaround once transformers ships a fix and TRT-LLM (or
-    any other dependency) upgrades to that fixed version.
+    Session-scoped: runs once per worker process. Under pytest-xdist each worker
+    applies and restores env vars independently — there is no cross-worker
+    coordination needed since env vars are process-local.
     """
-    os.environ["HF_HUB_OFFLINE"] = "1"
-
-    # Apply the patch in this process
+    models_dir = pytestconfig.getoption("--models-dir")
+    if not models_dir:
+        yield
+        return
+    orig = _apply_models_dir_env(models_dir)
     try:
-        from huggingface_hub.errors import OfflineModeIsEnabled
-        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-
-        original = PreTrainedTokenizerBase._patch_mistral_regex
-
-        @classmethod  # type: ignore[misc]
-        def _safe_patch(cls, tokenizer, *args, **kwargs):
-            try:
-                return original.__func__(cls, tokenizer, *args, **kwargs)
-            except OfflineModeIsEnabled:
-                return tokenizer
-
-        PreTrainedTokenizerBase._patch_mistral_regex = _safe_patch
-    except (ImportError, AttributeError):
-        return  # transformers version without _patch_mistral_regex — nothing to do
-
-    # Write a sitecustomize.py so subprocesses also get the patch
-    patch_dir = os.path.join(tempfile.gettempdir(), "dynamo_test_hf_patch")
-    os.makedirs(patch_dir, exist_ok=True)
-    with open(os.path.join(patch_dir, "sitecustomize.py"), "w") as f:
-        f.write(
-            "import os\n"
-            "if os.environ.get('HF_HUB_OFFLINE') == '1':\n"
-            "    try:\n"
-            "        from transformers.tokenization_utils_base import"
-            " PreTrainedTokenizerBase as _T\n"
-            "        from huggingface_hub.errors import"
-            " OfflineModeIsEnabled as _E\n"
-            "        _orig = _T._patch_mistral_regex\n"
-            "        @classmethod\n"
-            "        def _safe(cls, tokenizer, *a, **kw):\n"
-            "            try:\n"
-            "                return _orig.__func__(cls, tokenizer, *a, **kw)\n"
-            "            except _E:\n"
-            "                return tokenizer\n"
-            "        _T._patch_mistral_regex = _safe\n"
-            "    except (ImportError, AttributeError):\n"
-            "        pass\n"
-        )
-    pythonpath = os.environ.get("PYTHONPATH", "")
-    os.environ["PYTHONPATH"] = f"{patch_dir}:{pythonpath}" if pythonpath else patch_dir
-    logging.info(
-        "Enabled HF_HUB_OFFLINE with _patch_mistral_regex workaround "
-        "(see https://github.com/huggingface/transformers/issues/44843)"
-    )
-
-
-def _disable_offline_with_mistral_patch():
-    """Undo _enable_offline_with_mistral_patch."""
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    patch_dir = os.path.join(tempfile.gettempdir(), "dynamo_test_hf_patch")
-    pythonpath = os.environ.get("PYTHONPATH", "")
-    os.environ["PYTHONPATH"] = pythonpath.replace(f"{patch_dir}:", "").replace(
-        patch_dir, ""
-    )
+        yield
+    finally:
+        _restore_models_dir_env(orig)
 
 
 @pytest.fixture(scope="session")
-def predownload_models(pytestconfig):
-    """Fixture wrapper around download_models for models used in collected tests"""
-    # Get models from pytest config if available, otherwise fall back to TEST_MODELS
+def predownload_models(pytestconfig, _models_dir_env):
+    """Fixture wrapper around download_models for models used in collected tests.
+
+    Uses a file lock so that under xdist, only one worker downloads at a time
+    and the rest reuse the HuggingFace cache.
+
+    When --models-dir is passed, _models_dir_env has already set up HF env vars;
+    this fixture simply yields without downloading.
+
+    _models_dir_env is declared as a dependency to ensure HF env vars are
+    configured before any download attempt, even though its yielded value is unused.
+    """
+    if pytestconfig.getoption("--models-dir"):
+        yield
+        return
+    if os.environ.get(_GPU_PARALLEL_DOWNLOADS_READY_ENV) == "1":
+        yield
+        return
+
     models = getattr(pytestconfig, "models_to_download", None)
-    if models:
-        logging.info(
-            f"Downloading {len(models)} models needed for collected tests\nModels: {models}"
-        )
-        download_models(model_list=list(models))
-    else:
-        # Fallback to original behavior if extraction failed
-        download_models()
+    with FileLock(_download_lock_path):
+        if models:
+            logging.info(
+                f"Downloading {len(models)} models needed for collected tests\nModels: {models}"
+            )
+            download_models(model_list=list(models))
+        else:
+            download_models()
 
     _enable_offline_with_mistral_patch()
     yield
@@ -266,22 +591,34 @@ def predownload_models(pytestconfig):
 
 
 @pytest.fixture(scope="session")
-def predownload_tokenizers(pytestconfig):
-    """Fixture wrapper around download_models for tokenizers used in collected tests"""
-    # Get models from pytest config if available, otherwise fall back to TEST_MODELS
-    models = getattr(pytestconfig, "models_to_download", None)
-    if models:
-        logging.info(
-            f"Downloading tokenizers for {len(models)} models needed for collected tests\nModels: {models}"
-        )
-        download_models(model_list=list(models), ignore_weights=True)
-    else:
-        # Fallback to original behavior if extraction failed
-        download_models(ignore_weights=True)
+def predownload_tokenizers(pytestconfig, _models_dir_env):
+    """Fixture wrapper around download_models for tokenizers used in collected tests.
 
-    # Skip redundant HuggingFace API calls in worker subprocesses since
-    # tokenizers are already cached. This avoids flaky timeouts from slow
-    # HF API responses (the RepoInfo fetch still happens even for cached models).
+    Uses a file lock so that under xdist, only one worker downloads at a time.
+
+    When --models-dir is passed, _models_dir_env has already set up HF env vars;
+    this fixture simply yields without downloading.
+
+    _models_dir_env is declared as a dependency to ensure HF env vars are
+    configured before any download attempt, even though its yielded value is unused.
+    """
+    if pytestconfig.getoption("--models-dir"):
+        yield
+        return
+    if os.environ.get(_GPU_PARALLEL_DOWNLOADS_READY_ENV) == "1":
+        yield
+        return
+
+    models = getattr(pytestconfig, "models_to_download", None)
+    with FileLock(_download_lock_path):
+        if models:
+            logging.info(
+                f"Downloading tokenizers for {len(models)} models needed for collected tests\nModels: {models}"
+            )
+            download_models(model_list=list(models), ignore_weights=True)
+        else:
+            download_models(ignore_weights=True)
+
     _enable_offline_with_mistral_patch()
     yield
     _disable_offline_with_mistral_patch()
@@ -317,46 +654,94 @@ def _item_has_marker(item, marker_name):
     return False
 
 
+def _check_sglang_mm_hashes_present(items) -> None:
+    """Log whether the installed sglang has the mm_hashes interop hook
+    (sgl-project/sglang#25300). SGLang v0.5.13+ carries this upstream; this
+    check is just for diagnostic clarity when the strong-gate MM-routing
+    assertion later trips on an older image."""
+    if not any("test_sglang" in i.nodeid and "mm_" in i.nodeid for i in items):
+        return
+    try:
+        import sglang
+
+        io_struct = Path(sglang.__file__).parent / "srt/managers/io_struct.py"
+        present = "mm_hashes:" in io_struct.read_text()
+    except Exception as exc:
+        _logger.warning("sglang mm_hashes interop probe failed: %s", exc)
+        return
+    _logger.info(
+        "sglang mm_hashes interop: %s",
+        "present"
+        if present
+        else "MISSING — image was built without the "
+        "vendored sgl-project/sglang#25300 patch; MM-aware routing tests "
+        "will degrade to text-prefix fallback.",
+    )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     """
     This function is called to modify the list of tests to run.
     """
-    # Auto-skip tests marked with a framework marker when the framework is not installed
+    _check_sglang_mm_hashes_present(items)
+    # Auto-skip tests marked with a framework marker when the framework is not
+    # installed. Framework markers are also how CI selects which container runs a
+    # test, so a test that inspects the container itself must carry every
+    # framework marker to be selected everywhere -- and would then be skipped
+    # everywhere, since no image ships all of them. framework_agnostic opts such
+    # a test out of the skip while leaving its selection markers intact.
     framework_markers = {
         "trtllm": "tensorrt_llm",
         "vllm": "vllm",
         "sglang": "sglang",
-        "kvbm": "kvbm",
         "lmcache": "lmcache",
     }
     for marker_name, module_name in framework_markers.items():
         if importlib.util.find_spec(module_name) is None:
             skip = pytest.mark.skip(reason=f"{module_name} is not installed")
             for item in items:
-                if _item_has_marker(item, marker_name):
+                if _item_has_marker(item, marker_name) and not _item_has_marker(
+                    item, "framework_agnostic"
+                ):
                     item.add_marker(skip)
 
-    # Skip tests that exceed --max-vram-gib
+    # Deselect tests based on --max-vram-gib:
+    #   - Tests whose profiled VRAM exceeds the limit are removed
+    #   - Tests WITHOUT a VRAM marker are also removed (unknown VRAM = unsafe)
+    # Using deselect (not skip) so they never reach the xdist scheduler.
+    # Skip all VRAM logic during --collect-only (just listing tests).
     vram_limit = config.getoption("--max-vram-gib", default=None)
-    if vram_limit is not None:
-        skip_vram = pytest.mark.skip(
-            reason=f"requires more than {vram_limit} GiB VRAM (--max-vram-gib={vram_limit})"
-        )
+    if vram_limit is not None and not config.option.collectonly:
+        keep = []
+        deselected = []
         for item in items:
-            vram_mark = item.get_closest_marker("max_vram_gib")
-            if vram_mark and vram_mark.args and vram_mark.args[0] > vram_limit:
-                item.add_marker(skip_vram)
+            vram_mark = item.get_closest_marker("profiled_vram_gib")
+            if vram_mark and vram_mark.args and vram_mark.args[0] <= vram_limit:
+                keep.append(item)
+            else:
+                deselected.append(item)
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = keep
 
-    # --dry-run: print run/skip breakdown and exit without executing tests
+    # Write test metadata for the GPU orchestrator to read.
+    if vram_limit is not None and not config.option.collectonly:
+        # Delayed: see vram_utils pynvml note in pytest_configure
+        from tests.utils.vram_utils import print_gpu_plan, write_test_meta
+
+        write_test_meta(items)
+
+    # --dry-run: print run/skip breakdown and exit without executing tests.
+    # At this point, items only contains tests that passed --max-vram-gib
+    # filtering (deselected items were already removed above).
     if config.getoption("--dry-run", default=False):
         would_run = []
         would_skip = []
-        unmarked = []
         for item in items:
-            vram_mark = item.get_closest_marker("max_vram_gib")
+            vram_mark = item.get_closest_marker("profiled_vram_gib")
             vram_val = vram_mark.args[0] if vram_mark and vram_mark.args else None
-            name = item.nodeid.split("::", 1)[1] if "::" in item.nodeid else item.nodeid
+            name = item.nodeid
 
             skip_reasons = []
             for marker in item.iter_markers("skip"):
@@ -365,39 +750,34 @@ def pytest_collection_modifyitems(config, items):
                     reason = marker.args[0]
                 skip_reasons.append(reason or "no reason given")
 
-            vram_skipped = (
-                vram_limit is not None
-                and vram_val is not None
-                and vram_val > vram_limit
-            )
-            if vram_skipped:
-                skip_reasons.insert(0, f"{vram_val} GiB > {vram_limit} GiB VRAM limit")
-
             if skip_reasons:
                 would_skip.append((name, vram_val, skip_reasons))
-            elif vram_val is not None:
-                would_run.append((name, vram_val))
             else:
-                unmarked.append(name)
+                would_run.append((name, vram_val))
 
         print(f"\n{'=' * 60}")
-        print(
-            f"--max-vram-gib={vram_limit or 'not set'}  |  {len(items)} tests selected"
-        )
+        print(f"--max-vram-gib={vram_limit or 'not set'}  |  {len(items)} tests")
         print(f"{'=' * 60}")
         if would_run:
             print(f"\nWould RUN ({len(would_run)}):")
             for name, gib in would_run:
-                print(f"  {name}  ({gib} GiB)")
+                gib_str = f"  ({gib} GiB)" if gib is not None else ""
+                print(f"  {name}{gib_str}")
         if would_skip:
             print(f"\nWould SKIP ({len(would_skip)}):")
             for name, vram_val, reasons in would_skip:
                 vram_str = f"  ({vram_val} GiB)" if vram_val is not None else ""
                 print(f"  {name}{vram_str}  -- {'; '.join(reasons)}")
-        if unmarked:
-            print(f"\nNo VRAM marker — always run ({len(unmarked)}):")
-            for name in unmarked:
-                print(f"  {name}")
+
+        gpus = config.stash.get(_gpu_parallel_gpus_key, None)
+        gpu_indices = config.stash.get(_gpu_indices_key, None)
+        if gpus and vram_limit is not None:
+            visible = (
+                [g for g in gpus if g["index"] in gpu_indices]
+                if gpu_indices is not None
+                else gpus
+            )
+            print_gpu_plan(visible, vram_limit, would_run)
         print()
         items.clear()
         return
@@ -410,9 +790,12 @@ def pytest_collection_modifyitems(config, items):
             getattr(m, "name", "") == "skip" for m in getattr(item, "own_markers", [])
         ):
             continue
-        model_mark = item.get_closest_marker("model")
-        if model_mark and model_mark.args:
-            models_to_download.add(model_mark.args[0])
+        for model_mark in item.iter_markers("model"):
+            # model(repo_id, revision=...) pins the download, so a test that
+            # loads a fixed revision finds it cached once HF_HUB_OFFLINE is set.
+            revision = model_mark.kwargs.get("revision")
+            for repo_id in model_mark.args:
+                models_to_download.add(f"{repo_id}@{revision}" if revision else repo_id)
 
     # Store models to download in pytest config for fixtures to access
     if models_to_download:
@@ -420,13 +803,11 @@ def pytest_collection_modifyitems(config, items):
 
 
 class EtcdServer(ManagedProcess):
-    def __init__(self, request, port=2379, timeout=300):
+    def __init__(self, request, port=2379, timeout=300, *, start_port=2380):
         # Allocate free ports if port is 0
         use_random_port = port == 0
         if use_random_port:
-            # Need two ports: client port and peer port for parallel execution
-            # Start from 2380 (etcd default 2379 + 1)
-            port, peer_port = allocate_ports(2, 2380)
+            port, peer_port = allocate_ports(2, start_port)
         else:
             peer_port = None
 
@@ -630,8 +1011,8 @@ class SharedManagedProcess:
         self.port_file = root_tmp / f"{resource_name}_port"
         self.lock_file = str(self.port_file) + ".lock"
 
-    def _create_server(self, port: int) -> ManagedProcess:
-        """Create the underlying server instance. Must be implemented by subclasses."""
+    def _create_server(self) -> tuple[ManagedProcess, int]:
+        """Create the server and return its client port."""
         raise NotImplementedError
 
     def _is_port_in_use(self, port: int) -> bool:
@@ -677,10 +1058,9 @@ class SharedManagedProcess:
                     logging.warning(
                         f"[{self.resource_name}] Stale port file: port {stored_port} not in use, starting fresh"
                     )
-                self.port = allocate_port(self.start_port)
-                self._write_port(self.port)
-                self._server = self._create_server(self.port)
+                self._server, self.port = self._create_server()
                 self._server.__enter__()
+                self._write_port(self.port)
                 logging.info(
                     f"[{self.resource_name}] Started process on port {self.port}"
                 )
@@ -700,12 +1080,13 @@ class SharedEtcdServer(SharedManagedProcess):
         # Create a log directory for session-scoped servers
         self._log_dir = tempfile.mkdtemp(prefix=f"pytest_{self.resource_name}_logs_")
 
-    def _create_server(self, port: int) -> ManagedProcess:
-        """Create EtcdServer instance."""
-        server = EtcdServer(self.request, port=port, timeout=self.timeout)
-        # Override log_dir since request.node.name is empty in session scope
+    def _create_server(self) -> tuple[ManagedProcess, int]:
+        # Reserve both ports so the client cannot collide with the peer listener.
+        server = EtcdServer(
+            self.request, port=0, timeout=self.timeout, start_port=self.start_port
+        )
         server.log_dir = self._log_dir
-        return server
+        return server, server.port
 
 
 class SharedNatsServer(SharedManagedProcess):
@@ -724,8 +1105,8 @@ class SharedNatsServer(SharedManagedProcess):
         self._log_dir = tempfile.mkdtemp(prefix=f"pytest_{self.resource_name}_logs_")
         self._disable_jetstream = disable_jetstream
 
-    def _create_server(self, port: int) -> ManagedProcess:
-        """Create NatsServer instance."""
+    def _create_server(self) -> tuple[ManagedProcess, int]:
+        port = allocate_port(self.start_port)
         server = NatsServer(
             self.request,
             port=port,
@@ -734,7 +1115,7 @@ class SharedNatsServer(SharedManagedProcess):
         )
         # Override log_dir since request.node.name is empty in session scope
         server.log_dir = self._log_dir
-        return server
+        return server, port
 
 
 @pytest.fixture
@@ -764,24 +1145,12 @@ def request_plane(request):
 
 
 @pytest.fixture
-def durable_kv_events(request):
-    """
-    Whether to use durable KV events via JetStream. Defaults to False (NATS Core mode).
-
-    When False (default):
-    - NATS server starts without JetStream (-js flag omitted) for faster startup
-    - Workers use local indexer mode (NATS Core / fire-and-forget events)
-
-    When True:
-    - NATS server starts with JetStream for durable KV event distribution
-    - Workers use --durable-kv-events flag to publish to JetStream
-
-    To use JetStream mode:
-        @pytest.mark.parametrize("durable_kv_events", [True], indirect=True)
-        def test_example(runtime_services_dynamic_ports):
-            ...
-    """
-    return getattr(request, "param", False)
+def event_plane(request, monkeypatch):
+    """Explicit event plane for tests that must pin a transport."""
+    value = getattr(request, "param", None)
+    if value is not None:
+        monkeypatch.setenv("DYN_EVENT_PLANE", value)
+    return value
 
 
 @pytest.fixture()
@@ -791,6 +1160,8 @@ def runtime_services(request, discovery_backend, request_plane):
 
     - If discovery_backend != "etcd", etcd is not started (returns None)
     - If request_plane != "nats", NATS is not started (returns None)
+    - The event plane follows the runtime default (ZMQ); set DYN_EVENT_PLANE=nats
+      for tests that need the NATS event plane.
 
     Returns a tuple of (nats_process, etcd_process) where each has a .port attribute.
     """
@@ -811,7 +1182,11 @@ def runtime_services(request, discovery_backend, request_plane):
 
 @pytest.fixture()
 def runtime_services_dynamic_ports(
-    request, discovery_backend, request_plane, durable_kv_events
+    request,
+    discovery_backend,
+    request_plane,
+    event_plane,
+    monkeypatch,
 ):
     """Provide NATS and Etcd servers with truly dynamic ports per test.
 
@@ -825,52 +1200,43 @@ def runtime_services_dynamic_ports(
       leak across workers.
 
     - If discovery_backend != "etcd", etcd is not started (returns None)
-    - NATS is always started when etcd is used, because KV events require NATS
-      regardless of the request_plane (tcp/nats only affects request transport)
-    - NATS Core mode (no JetStream) is the default; JetStream is enabled when durable_kv_events=True
+    - The event plane follows the runtime default (ZMQ). NATS is still started so
+      the NATS opt-in paths stay available, unless a TCP test explicitly selects
+      the ZMQ event plane.
 
     Returns a tuple of (nats_process, etcd_process) where each has a .port attribute.
     """
-    import os
-
     # Port cleanup is now handled in NatsServer and EtcdServer __exit__ methods
-    # Always start NATS when etcd is used - KV events require NATS regardless of request_plane
-    # When durable_kv_events=False (default), disable JetStream for faster startup
-    if discovery_backend == "etcd":
-        with NatsServer(
-            request, port=0, disable_jetstream=not durable_kv_events
-        ) as nats_process:
-            with EtcdServer(request, port=0) as etcd_process:
-                # Save original env vars (may be set by session-scoped fixture)
-                orig_nats = os.environ.get("NATS_SERVER")
-                orig_etcd = os.environ.get("ETCD_ENDPOINTS")
+    # Start NATS when etcd is used so the NATS opt-in paths stay available.
+    nats_required = request_plane == "nats" or event_plane == "nats"
+    nats_free = event_plane == "zmq" and not nats_required
+    if nats_free:
+        monkeypatch.delenv("NATS_SERVER", raising=False)
 
-                # Set environment variables for this test's dynamic ports
-                os.environ["NATS_SERVER"] = f"nats://localhost:{nats_process.port}"
-                os.environ["ETCD_ENDPOINTS"] = f"http://localhost:{etcd_process.port}"
+    if discovery_backend == "etcd" and nats_free:
+        with EtcdServer(request, port=0) as etcd_process:
+            monkeypatch.setenv(
+                "ETCD_ENDPOINTS", f"http://localhost:{etcd_process.port}"
+            )
+            yield None, etcd_process
+    elif discovery_backend == "etcd":
+        with NatsServer(request, port=0, disable_jetstream=True) as nats_process:
+            with EtcdServer(request, port=0) as etcd_process:
+                # Set environment variables for this test's dynamic ports.
+                # monkeypatch.setenv auto-restores them (including any values set by
+                # the session-scoped fixture) at test teardown.
+                monkeypatch.setenv(
+                    "NATS_SERVER", f"nats://localhost:{nats_process.port}"
+                )
+                monkeypatch.setenv(
+                    "ETCD_ENDPOINTS", f"http://localhost:{etcd_process.port}"
+                )
 
                 yield nats_process, etcd_process
-
-                # Restore original env vars (or remove if they weren't set)
-                if orig_nats is not None:
-                    os.environ["NATS_SERVER"] = orig_nats
-                else:
-                    os.environ.pop("NATS_SERVER", None)
-                if orig_etcd is not None:
-                    os.environ["ETCD_ENDPOINTS"] = orig_etcd
-                else:
-                    os.environ.pop("ETCD_ENDPOINTS", None)
-    elif request_plane == "nats":
-        with NatsServer(
-            request, port=0, disable_jetstream=not durable_kv_events
-        ) as nats_process:
-            orig_nats = os.environ.get("NATS_SERVER")
-            os.environ["NATS_SERVER"] = f"nats://localhost:{nats_process.port}"
+    elif nats_required:
+        with NatsServer(request, port=0, disable_jetstream=True) as nats_process:
+            monkeypatch.setenv("NATS_SERVER", f"nats://localhost:{nats_process.port}")
             yield nats_process, None
-            if orig_nats is not None:
-                os.environ["NATS_SERVER"] = orig_nats
-            else:
-                os.environ.pop("NATS_SERVER", None)
     else:
         yield None, None
 
@@ -940,22 +1306,68 @@ def num_system_ports(request) -> int:
 
 
 @pytest.fixture(scope="function")
-def dynamo_dynamic_ports(num_system_ports) -> Generator[ServicePorts, None, None]:
+def dynamo_dynamic_ports(
+    request, num_system_ports
+) -> Generator[ServicePorts, None, None]:
     """Allocate per-test ports for Dynamo deployments.
 
     - frontend_port: OpenAI-compatible HTTP/gRPC ingress (dynamo.frontend)
     - system_ports: List of worker metrics/system ports (configurable count via num_system_ports)
-    - kv_event_port: ZMQ port for vLLM KV event publishing (avoids collisions under xdist)
+    - kv_event_ports: one ZMQ port per worker for vLLM KV event publishing
+    - engine_http_ports/engine_grpc_ports/engine_kv_replay_ports: one set per
+      worker for engines launched out of process (sidecars); only with
+      @pytest.mark.engine_ports
     """
-    frontend_port = allocate_port(DefaultPort.FRONTEND.value)
-    system_port_list = allocate_ports(num_system_ports, DefaultPort.SYSTEM1.value)
-    kv_event_port = allocate_port(DefaultPort.SYSTEM1.value)
-    all_ports = [frontend_port, *system_port_list, kv_event_port]
+    # Track ports as they are allocated so a failure mid-sequence (e.g. NIXL
+    # allocation raising) still cleans up earlier reservations via finally,
+    # rather than leaking them until stale cleanup and exhausting the xdist pool.
+    all_ports: list[int] = []
     try:
+        frontend_port = allocate_port(DynamoPortRange.FRONTEND.value)
+        all_ports.append(frontend_port)
+        system_port_list = allocate_ports(num_system_ports, DynamoPortRange.SERVE.value)
+        all_ports.extend(system_port_list)
+        # One block, so a data-parallel engine can publish on the first port + rank.
+        kv_event_ports = allocate_contiguous_ports(
+            1, num_system_ports, DynamoPortRange.SERVE.value
+        )
+        all_ports.extend(kv_event_ports)
+        fpm_port = allocate_port(DynamoPortRange.FPM.value)
+        all_ports.append(fpm_port)
+        # One NIXL side-channel port per worker (avoids xdist collisions on shared hosts).
+        nixl_side_channel_ports = allocate_ports(
+            num_system_ports, DynamoPortRange.NIXL.value
+        )
+        all_ports.extend(nixl_side_channel_ports)
+        engine_http_ports: list[int] = []
+        engine_grpc_ports: list[int] = []
+        engine_kv_replay_ports: list[int] = []
+        if request.node.get_closest_marker("engine_ports"):
+            # One block each, so a single-worker test's DP engine can bind the
+            # first port + rank, up to num_system_ports ranks. With several
+            # workers, worker N's rank k would take worker N+k's port.
+            engine_http_ports = allocate_contiguous_ports(
+                1, num_system_ports, DynamoPortRange.SERVE.value
+            )
+            all_ports.extend(engine_http_ports)
+            engine_grpc_ports = allocate_contiguous_ports(
+                1, num_system_ports, DynamoPortRange.SERVE.value
+            )
+            all_ports.extend(engine_grpc_ports)
+            # One block, so a data-parallel engine can replay on the first port + rank.
+            engine_kv_replay_ports = allocate_contiguous_ports(
+                1, num_system_ports, DynamoPortRange.SERVE.value
+            )
+            all_ports.extend(engine_kv_replay_ports)
         yield ServicePorts(
             frontend_port=frontend_port,
             system_ports=system_port_list,
-            kv_event_port=kv_event_port,
+            kv_event_ports=kv_event_ports,
+            fpm_port=fpm_port,
+            nixl_side_channel_ports=nixl_side_channel_ports,
+            engine_http_ports=engine_http_ports,
+            engine_grpc_ports=engine_grpc_ports,
+            engine_kv_replay_ports=engine_kv_replay_ports,
         )
     finally:
         deallocate_ports(all_ports)

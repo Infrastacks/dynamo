@@ -22,21 +22,18 @@ USER root
 
 # Install AWS EFA installer with bundled libfabric and aws-ofi-nccl
 # Flags explanation:
-#   --skip-kmod: Skip kernel module installation (handled by host)
-#   --skip-limit-conf: Skip ulimit configuration (handled by container runtime)
-#   --no-verify: Skip GPG verification (optional, can be removed if verification is needed)
+#   --build-ngc turns on --yes, --skip-kmod, --skip-limit-conf and --no-verify (Ubuntu only)
+#   --skip-rdma-core skips rdma-core packages
+#   --skip-mpi skips mpi packages
 # Cache apt downloads; sharing=locked avoids apt/dpkg races with concurrent builds.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    mkdir -p /tmp/efa && \
-    cd /tmp/efa && \
     curl --retry 3 --retry-delay 2 -fsSL -o aws-efa-installer-${EFA_VERSION}.tar.gz \
         https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_VERSION}.tar.gz && \
     tar -xf aws-efa-installer-${EFA_VERSION}.tar.gz && \
     cd aws-efa-installer && \
     apt-get update && \
-    ./efa_installer.sh -y --skip-kmod --skip-limit-conf --no-verify && \
-    rm -rf /tmp/efa && \
-    rm -rf /opt/amazon/aws-ofi-nccl && \
+    ./efa_installer.sh --skip-mpi --skip-rdma-core --build-ngc && \
+    cd .. && rm -rf aws-efa-installer* && \
     ldconfig
 
 ENV EFA_VERSION="${EFA_VERSION}"
@@ -44,6 +41,3 @@ ENV EFA_VERSION="${EFA_VERSION}"
 {% if target == "runtime" %}
 USER dynamo
 {% endif %}
-
-ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]
-CMD []

@@ -285,6 +285,20 @@ impl MeteringGuard {
     }
 }
 
+impl dynamo_http_server::metrics::ResponseObserver for MeteringGuard {
+    fn record_tokens(&self, input: usize, output: usize) {
+        MeteringGuard::record_tokens(self, input, output);
+    }
+
+    fn record_ttft(&self, ttft_ms: f64) {
+        MeteringGuard::record_ttft(self, ttft_ms);
+    }
+
+    fn mark_ok(&self) {
+        MeteringGuard::mark_ok(self);
+    }
+}
+
 impl Drop for MeteringGuard {
     fn drop(&mut self) {
         let duration_ms = self.start_time.elapsed().as_secs_f64() * 1000.0;

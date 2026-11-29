@@ -121,9 +121,9 @@ Service Options:
   --model PATH              Model path (default: nvidia/Llama-3.1-8B-Instruct-FP8)
   --model-name NAME         Served model name (default: same as --model)
   --workers N               Number of mocker workers (default: 2)
-  --speedup-ratio RATIO     Mocker speedup ratio (default: 1.0; 0 = infinite)
+  --speedup-ratio RATIO     Mocker speedup ratio (default: 1.0; use large value for near-instant)
   --data-parallel-size N    Mocker DP workers (default: 1)
-  --request-plane PLANE     nats|http|tcp (default: tcp)
+  --request-plane PLANE     nats|tcp (default: tcp)
   --event-plane PLANE       nats|zmq (default: nats)
   --frontend-port PORT      Frontend HTTP port (default: 8000)
   --planner-profile PATH    Planner profile data path
@@ -426,7 +426,6 @@ FRONTEND_ENV=(
     HF_HUB_OFFLINE=1
     DYN_HTTP_PORT="$FRONTEND_PORT"
     DYN_PERF_DIAG=1
-    DYN_ENABLE_NVTX=1
     DYN_REQUEST_PLANE="$REQUEST_PLANE"
     DYN_EVENT_PLANE="$EVENT_PLANE"
 )
@@ -443,14 +442,13 @@ if [[ -n "$TOKENIZER_BACKEND" ]]; then
     echo "  Tokenizer backend: $TOKENIZER_BACKEND (DYN_TOKENIZER=$_DYN_TOK_VAL)"
 fi
 
-# Enable Rust NVTX annotations when nsys profiling is active.
-# The Rust NVTX subsystem (lib/runtime/src/nvtx.rs) requires both the
-# compile-time "nvtx" feature AND this runtime env var. We only set it
-# when nsys is active to avoid the ~50ns/annotation overhead during
-# clean throughput runs.
+# Enable NVTX annotations when nsys profiling is active. DYN_NVTX switches
+# both the Rust ranges (lib/runtime/src/nvtx.rs, which also need the
+# compile-time "nvtx" feature) and the Python ones. We only set it when nsys
+# is active, so clean throughput runs don't pay the per-annotation cost.
 if [[ "$HAS_NSYS" == true ]]; then
-    FRONTEND_ENV+=(DYN_ENABLE_RUST_NVTX=1)
-    echo "  Rust NVTX annotations: enabled"
+    FRONTEND_ENV+=(DYN_NVTX=1)
+    echo "  NVTX annotations: enabled"
 fi
 
 if [[ "$HAS_NSYS" == true ]]; then

@@ -15,13 +15,19 @@
 //!
 //! ## Naming Conventions
 //!
+//! Before adding or changing a name here, read `.ai/metrics-guidelines.md`, which also covers
+//! labels, registration, stability, and documentation. Existing names that break these
+//! conventions are kept for compatibility; do not copy them, and do not rename them as a
+//! side effect of another change.
+//!
 //! All metric names should follow: `{prefix}_{name}_{suffix}`
 //!
 //! **Prefix**: Component identifier (`dynamo_component_`, `dynamo_frontend_`, etc.)
 //! **Name**: Descriptive snake_case name indicating what is measured
 //! **Suffix**:
-//!   - Units: `_seconds`, `_bytes`, `_ms`, `_percent`, `_messages`, `_connections`
-//!   - Counters: `_total` (not `total_` prefix) - for cumulative metrics that only increase
+//!   - Units, in base form: `_seconds` (not `_ms`), `_bytes`, `_tokens`, and `_ratio` for a
+//!     value from 0 to 1 (not `_percent`)
+//!   - Counters: `_total` (not `total_` prefix), after the unit - for cumulative metrics that only increase
 //!   - Gauges: No `_total` suffix - for current state metrics that can go up and down
 //!   - Note: Do not use `_counter`, `_gauge`, `_time`, or `_size` in Prometheus names (too vague)
 //!
@@ -29,14 +35,13 @@
 //! - ❌ `_counter` → ✅ `_total`
 //! - ❌ `_sum` → ✅ `_total`
 //! - ❌ `_gauge` → ✅ (no suffix needed for current values)
-//! - ❌ `_time` → ✅ `_seconds`, `_ms`, `_hours`, `_duration_seconds`
-//! - ❌ `_time_total` → ✅ `_seconds_total`, `_ms_total`, `_hours_total`
-//! - ❌ `_total_time` → ✅ `_seconds_total`, `_ms_total`, `_hours_total`
+//! - ❌ `_time`, `_ms` → ✅ `_seconds`, `_duration_seconds`
+//! - ❌ `_time_total`, `_total_time`, `_ms_total` → ✅ `_seconds_total`
 //! - ❌ `_total_time_seconds` → ✅ `_seconds_total`
-//! - ❌ `_average_time` → ✅ `_seconds_avg`, `_ms_avg`
-//! - ❌ `_size` → ✅ `_bytes`, `_total`, `_length`
-//! - ❌ `_some_request_size` → ✅ `_some_request_bytes_avg`
-//! - ❌ `_rate` → ✅ `_per_second`, `_per_minute`
+//! - ❌ `_average_time` → ✅ a `_seconds` histogram; its average is `rate(x_sum[5m]) / rate(x_count[5m])`
+//! - ❌ `_size` → ✅ `_bytes`, `_tokens`
+//! - ❌ `_percent` → ✅ `_ratio` (0 to 1)
+//! - ❌ `_rate`, `_per_second` → ✅ a `_total` counter, charted with `rate()`
 //! - ❌ `disconnected_clients_total` → ✅ `disconnected_clients` (gauge, not counter)
 //! - ❌ `inflight_requests_total` → ✅ `inflight_requests` (gauge, not counter)
 //! - ❌ `connections_total` → ✅ `current_connections` (gauge, not counter)
@@ -46,10 +51,10 @@
 //! - ✅ `dynamo_frontend_request_duration_seconds` - Request duration histogram (not `response_time`)
 //! - ✅ `dynamo_component_errors_total` - Total error counter (not `total_errors`)
 //! - ✅ `dynamo_component_memory_usage_bytes` - Memory usage gauge
-//! - ✅ `dynamo_frontend_inflight_requests` - Current inflight requests gauge
-//! - ✅ `dynamo_component_cpu_usage_percent` - CPU usage percentage
-//! - ✅ `dynamo_frontend_tokens_per_second` - Token generation rate
-//! - ✅ `dynamo_messaging_client_connection_duration_ms` - Connection time in milliseconds
+//! - ✅ `dynamo_frontend_active_requests` - Current active requests gauge
+//! - ✅ `dynamo_component_cpu_usage_ratio` - CPU usage from 0 to 1
+//! - ✅ `dynamo_frontend_output_tokens_total` - Output token counter; `rate()` gives tokens per second
+//! - ✅ `dynamo_messaging_client_connection_duration_seconds` - Connection time histogram
 //! - ✅ `dynamo_messaging_client_current_connections` - Current active connections gauge
 //! - ✅ `dynamo_messaging_client_in_messages_total` - Total messages received counter
 //!
@@ -94,6 +99,9 @@ pub mod name_prefix {
     /// Prefix for tokio runtime metrics (poll times, queue depths, stalls).
     pub const TOKIO: &str = "dynamo_tokio";
 
+    /// Prefix for metrics about the metrics system itself (combined gathers).
+    pub const METRICS: &str = "dynamo_metrics";
+
     /// Prefix for per-phase routing overhead latency (hashing, scheduling).
     /// Raw Prometheus, not component-scoped.
     pub const ROUTING_OVERHEAD: &str = "dynamo_routing_overhead";
@@ -136,8 +144,13 @@ pub mod labels {
     /// When a metric already has a label, injection does not overwrite it (original is preserved).
     pub const MODEL_NAME: &str = "model_name";
 
-    /// Label for worker type (e.g., "aggregated", "prefill", "decode", "encoder", etc.)
+    /// Label for worker type (e.g., "aggregated", "prefill", "decode", "encode", etc.)
     pub const WORKER_TYPE: &str = "worker_type";
+
+    /// Label for where a booked request is in its lifecycle: "prefill" until it is
+    /// marked prefill-complete, "decode" after. Distinct from `phase`, which names
+    /// the serving leg ("aggregated", "prefill", "decode").
+    pub const REQUEST_PHASE: &str = "request_phase";
 
     /// Label for router instance (discovery.instance_id() of the frontend)
     pub const ROUTER_ID: &str = "router_id";
@@ -167,8 +180,48 @@ pub mod frontend_service {
     /// Environment variable that overrides the default metric prefix
     pub const METRICS_PREFIX_ENV: &str = "DYN_METRICS_PREFIX";
 
+    /// Whether the frontend can route at least one inference request for a model
+    pub const MODEL_READY: &str = "model_ready";
+
+    /// Number of discovered physical workers by router admission state
+    pub const ROUTER_WORKERS: &str = "router_workers";
+
+    /// Current router admission state and reason for a discovered worker
+    pub const ROUTER_WORKER_STATE: &str = "router_worker_state";
+
     /// Total number of LLM requests processed
     pub const REQUESTS_TOTAL: &str = "requests_total";
+
+    /// Total number of LLM requests accepted by the frontend handler
+    pub const REQUESTS_STARTED_TOTAL: &str = "requests_started_total";
+
+    /// Admitted requests that have not produced an output token.
+    pub const AWAITING_FIRST_TOKEN_REQUESTS: &str = "awaiting_first_token_requests";
+    /// Known prompt tokens in inflight requests, labeled by state.
+    pub const INFLIGHT_INPUT_TOKENS: &str = "inflight_input_tokens";
+    /// Total known input tokens of admitted requests.
+    pub const INPUT_TOKENS_TOTAL: &str = "input_tokens_total";
+
+    /// Questions per admitted System One request.
+    pub const SYSTEMONE_QUESTIONS: &str = "systemone_questions";
+
+    /// Expanded prompt tokens per admitted System One request.
+    pub const SYSTEMONE_INPUT_TOKENS: &str = "systemone_input_tokens";
+
+    /// Requested candidate token IDs per admitted System One request.
+    pub const SYSTEMONE_CANDIDATE_IDS: &str = "systemone_candidate_ids";
+
+    /// Cached prompt tokens reported by a completed System One branch.
+    pub const SYSTEMONE_CACHED_TOKENS: &str = "systemone_cached_tokens";
+
+    /// Total question branches admitted for System One dispatch.
+    pub const SYSTEMONE_ADMITTED_BRANCHES_TOTAL: &str = "systemone_admitted_branches_total";
+
+    /// Duration of a System One execution phase in seconds.
+    pub const SYSTEMONE_PHASE_SECONDS: &str = "systemone_phase_seconds";
+
+    /// Total number of terminal semantic request failures.
+    pub const FAILURES_TOTAL: &str = "failures_total";
 
     /// Number of requests waiting in HTTP queue before receiving the first response (gauge)
     pub const QUEUED_REQUESTS: &str = "queued_requests";
@@ -176,6 +229,10 @@ pub mod frontend_service {
     /// Number of inflight/concurrent requests going to the engine (vLLM, SGLang, ...)
     /// Note: This is a gauge metric (current state) that can go up and down, so no _total suffix
     pub const INFLIGHT_REQUESTS: &str = "inflight_requests";
+
+    /// Number of requests currently being handled by the frontend, from HTTP handler
+    /// entry to response completion. Clearer name for what inflight_requests measures.
+    pub const ACTIVE_REQUESTS: &str = "active_requests";
 
     /// Number of disconnected clients (gauge that can go up and down)
     pub const DISCONNECTED_CLIENTS: &str = "disconnected_clients";
@@ -192,6 +249,32 @@ pub mod frontend_service {
     /// Predicted KV cache hit rate at routing time (0.0-1.0)
     pub const KV_HIT_RATE: &str = "kv_hit_rate";
 
+    /// Raw cached prefix tokens on the best eligible worker at selection (per routing attempt)
+    pub const KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL: &str =
+        "kv_best_eligible_cached_prefix_tokens_total";
+
+    /// Raw cached prefix tokens on the selected worker and DP rank at selection
+    pub const KV_SELECTED_CACHED_PREFIX_TOKENS_TOTAL: &str =
+        "kv_selected_cached_prefix_tokens_total";
+
+    /// Backend-reported cache-hit tokens
+    pub const KV_WORKER_REUSED_TOKENS_TOTAL: &str = "kv_worker_reused_tokens_total";
+
+    /// Upper-bound estimation of KV cache transfer latency in disaggregated serving (seconds)
+    pub const KV_TRANSFER_ESTIMATED_LATENCY_SECONDS: &str = "kv_transfer_estimated_latency_seconds";
+
+    /// Shared cache hit rate (0.0-1.0): fraction of request blocks found in shared cache
+    pub const SHARED_CACHE_HIT_RATE: &str = "shared_cache_hit_rate";
+
+    /// Shared cache blocks beyond device overlap for the selected worker
+    pub const SHARED_CACHE_BEYOND_BLOCKS: &str = "shared_cache_beyond_blocks";
+
+    /// Scheduler selections with less overlap than another eligible worker
+    pub const NON_MAX_OVERLAP_SELECTIONS_TOTAL: &str = "non_max_overlap_selections_total";
+
+    /// Effective KV overlap blocks lost by non-max-overlap selections
+    pub const OVERLAP_BLOCKS_LOST: &str = "overlap_blocks_lost";
+
     /// Number of cached tokens (prefix cache hits) per request
     pub const CACHED_TOKENS: &str = "cached_tokens";
 
@@ -206,6 +289,23 @@ pub mod frontend_service {
 
     /// Inter-token latency in seconds
     pub const INTER_TOKEN_LATENCY_SECONDS: &str = "inter_token_latency_seconds";
+
+    /// End-to-end latency of an OpenAI `/v1/embeddings` request, in seconds.
+    /// Separate from `REQUEST_DURATION_SECONDS` so its buckets can be sized for
+    /// pooling-model latencies (sub-second) without sacrificing resolution.
+    pub const EMBEDDING_LATENCY_SECONDS: &str = "embedding_latency_seconds";
+
+    /// Number of `image_url` content parts per request (histogram)
+    pub const IMAGES_PER_REQUEST: &str = "images_per_request";
+
+    /// Number of `video_url` content parts per request (histogram)
+    pub const VIDEOS_PER_REQUEST: &str = "videos_per_request";
+
+    /// Number of `audio_url` content parts per request (histogram)
+    pub const AUDIO_PER_REQUEST: &str = "audio_per_request";
+
+    /// Calculated image-placeholder token count per image-bearing request (histogram)
+    pub const IMAGE_TOKENS_PER_REQUEST: &str = "image_tokens_per_request";
 
     /// Model configuration metrics
     ///
@@ -232,8 +332,19 @@ pub mod frontend_service {
     /// Total number of request migrations due to worker unavailability
     pub const MODEL_MIGRATION_TOTAL: &str = "model_migration_total";
 
+    /// Time from detecting a migratable failure until recovery, terminal failure, or cancellation
+    pub const MODEL_MIGRATION_DURATION_SECONDS: &str = "model_migration_duration_seconds";
+
+    /// Total number of times migration was disabled because the sequence length
+    /// exceeded the configured max_seq_len limit
+    pub const MODEL_MIGRATION_MAX_SEQ_LEN_EXCEEDED_TOTAL: &str =
+        "model_migration_max_seq_len_exceeded_total";
+
     /// Total number of request cancellations
     pub const MODEL_CANCELLATION_TOTAL: &str = "model_cancellation_total";
+
+    /// Total number of requests rejected due to resource exhaustion
+    pub const MODEL_REJECTION_TOTAL: &str = "model_rejection_total";
 
     /// Active decode blocks (KV cache blocks) per worker
     /// Gauge metric tracking current KV cache block utilization for each worker
@@ -242,6 +353,10 @@ pub mod frontend_service {
     /// Active prefill tokens per worker
     /// Gauge metric tracking current queued prefill tokens for each worker
     pub const WORKER_ACTIVE_PREFILL_TOKENS: &str = "worker_active_prefill_tokens";
+
+    /// Active requests booked per worker, labeled by request phase
+    /// Gauge metric split into `prefill` (not yet marked prefill-complete) and `decode`
+    pub const WORKER_ACTIVE_REQUESTS: &str = "worker_active_requests";
 
     /// Last observed time to first token per worker (in seconds)
     /// Gauge metric tracking the most recent TTFT for each worker
@@ -261,8 +376,35 @@ pub mod frontend_service {
     /// Number of requests pending in the router's scheduler queue (gauge per worker_type)
     pub const ROUTER_QUEUE_PENDING_REQUESTS: &str = "router_queue_pending_requests";
 
+    /// Number of replicas allocated for a LoRA adapter (gauge per LoRA)
+    pub const LORA_REPLICA_FACTOR: &str = "lora_replica_factor";
+
+    /// Whether a LoRA adapter is actively receiving traffic (1=active, 0=inactive)
+    pub const LORA_IS_ACTIVE: &str = "lora_is_active";
+
+    /// Estimated load (windowed request count) for a LoRA adapter
+    pub const LORA_ESTIMATED_LOAD: &str = "lora_estimated_load";
+
+    /// Raw arrival count (windowed rate counter) for a LoRA adapter
+    pub const LORA_RAW_ARRIVAL_COUNT: &str = "lora_raw_arrival_count";
+
+    /// Number of in-flight (active) requests for a LoRA adapter
+    pub const LORA_ACTIVE_REQUESTS: &str = "lora_active_requests";
+
+    /// Total LoRA loads (new placements) this controller tick
+    pub const LORA_CHURN_LOADS_TOTAL: &str = "lora_churn_loads_total";
+
+    /// Total LoRA unloads (removed placements) this controller tick
+    pub const LORA_CHURN_UNLOADS_TOTAL: &str = "lora_churn_unloads_total";
+
+    /// MCF solver overflow count (unplaceable replicas)
+    pub const LORA_OVERFLOW_COUNT: &str = "lora_overflow_count";
+
     /// Label name for the type of migration
     pub const MIGRATION_TYPE_LABEL: &str = "migration_type";
+
+    /// Label name for the outcome of a migration
+    pub const MIGRATION_OUTCOME_LABEL: &str = "outcome";
 
     /// Label name for tokenizer operation
     pub const OPERATION_LABEL: &str = "operation";
@@ -283,6 +425,18 @@ pub mod frontend_service {
 
         /// Migration during ongoing request (stream disconnected)
         pub const ONGOING_REQUEST: &str = "ongoing_request";
+    }
+
+    /// Migration outcome label values
+    pub mod migration_outcome {
+        /// Migration recovered on another worker
+        pub const SUCCESS: &str = "success";
+
+        /// Migration ended without recovery
+        pub const FAILURE: &str = "failure";
+
+        /// Migration ended because the request was cancelled
+        pub const CANCELLED: &str = "cancelled";
     }
 
     /// Status label values
@@ -314,17 +468,27 @@ pub mod frontend_service {
         /// Model or resource not found (404)
         pub const NOT_FOUND: &str = "not_found";
 
-        /// Service overloaded, too many requests (503)
+        /// Service overloaded or rate limited (429 or 529)
         pub const OVERLOAD: &str = "overload";
+
+        /// Service unavailable because no backend worker can serve the request
+        pub const UNAVAILABLE: &str = "unavailable";
 
         /// Request cancelled by client or timeout
         pub const CANCELLED: &str = "cancelled";
+
+        /// Backend accepted the request but stopped responding (response inactivity timeout)
+        pub const RESPONSE_TIMEOUT: &str = "response_timeout";
 
         /// Internal server error (500 and other unexpected errors)
         pub const INTERNAL: &str = "internal";
 
         /// Feature not implemented (501)
         pub const NOT_IMPLEMENTED: &str = "not_implemented";
+
+        /// Media refused by a frontend serving a text-only model
+        /// (`--reject-media`)
+        pub const UNSUPPORTED_MODALITY: &str = "unsupported_modality";
     }
 }
 
@@ -358,6 +522,25 @@ pub mod work_handler {
     /// Backend processing: handle_payload entry to first response sent
     pub const TIME_TO_FIRST_RESPONSE_SECONDS: &str = "time_to_first_response_seconds";
 
+    /// Current items in the bounded work queue awaiting dispatcher pickup (gauge)
+    pub const QUEUE_DEPTH: &str = "queue_depth";
+
+    /// Configured capacity of the bounded work queue (gauge, static)
+    pub const QUEUE_CAPACITY: &str = "queue_capacity";
+
+    /// Requests rejected before TCP worker dispatch because the bounded work queue
+    /// was full or the dispatcher channel was closed.
+    pub const ENQUEUE_REJECTED_TOTAL: &str = "enqueue_rejected_total";
+
+    /// Time spent waiting to acquire a worker-pool permit (histogram)
+    pub const PERMIT_WAIT_SECONDS: &str = "permit_wait_seconds";
+
+    /// Current number of active worker-pool tasks holding a permit (gauge)
+    pub const POOL_ACTIVE_TASKS: &str = "pool_active_tasks";
+
+    /// Configured worker-pool size / total permits (gauge, static)
+    pub const POOL_CAPACITY: &str = "pool_capacity";
+
     /// Label name for error type classification
     pub const ERROR_TYPE_LABEL: &str = "error_type";
 
@@ -374,6 +557,9 @@ pub mod work_handler {
 
         /// Generation error
         pub const GENERATE: &str = "generate";
+
+        /// Response serialization error
+        pub const SERIALIZATION: &str = "serialization";
 
         /// Response publishing error
         pub const PUBLISH_RESPONSE: &str = "publish_response";
@@ -404,58 +590,17 @@ pub mod task_tracker {
     pub const TASKS_REJECTED_TOTAL: &str = "tasks_rejected_total";
 }
 
+/// Metrics about merging a DistributedRuntime's registry tree into one gather
+pub mod metrics_merge {
+    /// Metric families skipped because their help or type conflicted with an
+    /// earlier family of the same name
+    pub const CONFLICTS_TOTAL: &str = "merge_conflicts_total";
+}
+
 /// DistributedRuntime core metrics
 pub mod distributed_runtime {
     /// Total uptime of the DistributedRuntime in seconds
     pub const UPTIME_SECONDS: &str = "uptime_seconds";
-}
-
-/// KVBM
-pub mod kvbm {
-    /// The number of offload blocks from device to host
-    pub const OFFLOAD_BLOCKS_D2H: &str = "offload_blocks_d2h";
-
-    /// The number of offload blocks from host to disk
-    pub const OFFLOAD_BLOCKS_H2D: &str = "offload_blocks_h2d";
-
-    /// The number of offload blocks from device to disk (bypassing host memory)
-    pub const OFFLOAD_BLOCKS_D2D: &str = "offload_blocks_d2d";
-
-    /// The number of onboard blocks from host to device
-    pub const ONBOARD_BLOCKS_H2D: &str = "onboard_blocks_h2d";
-
-    /// The number of onboard blocks from disk to device
-    pub const ONBOARD_BLOCKS_D2D: &str = "onboard_blocks_d2d";
-
-    /// The number of matched tokens
-    pub const MATCHED_TOKENS: &str = "matched_tokens";
-
-    /// Host cache hit rate (0.0-1.0) from the sliding window
-    pub const HOST_CACHE_HIT_RATE: &str = "host_cache_hit_rate";
-
-    /// Disk cache hit rate (0.0-1.0) from the sliding window
-    pub const DISK_CACHE_HIT_RATE: &str = "disk_cache_hit_rate";
-
-    /// Object storage cache hit rate (0.0-1.0) from the sliding window
-    pub const OBJECT_CACHE_HIT_RATE: &str = "object_cache_hit_rate";
-
-    /// Number of blocks offloaded from device to object storage
-    pub const OFFLOAD_BLOCKS_D2O: &str = "offload_blocks_d2o";
-
-    /// Number of blocks onboarded from object storage to device
-    pub const ONBOARD_BLOCKS_O2D: &str = "onboard_blocks_o2d";
-
-    /// Bytes transferred to object storage (offload)
-    pub const OFFLOAD_BYTES_OBJECT: &str = "offload_bytes_object";
-
-    /// Bytes transferred from object storage (onboard)
-    pub const ONBOARD_BYTES_OBJECT: &str = "onboard_bytes_object";
-
-    /// Number of failed object storage read operations (blocks)
-    pub const OBJECT_READ_FAILURES: &str = "object_read_failures";
-
-    /// Number of failed object storage write operations (blocks)
-    pub const OBJECT_WRITE_FAILURES: &str = "object_write_failures";
 }
 
 /// Router per-request metrics (component-scoped via `MetricsHierarchy`).
@@ -490,9 +635,15 @@ pub mod routing_overhead {
 
     /// Total routing overhead per request
     pub const TOTAL_MS: &str = "overhead_total_ms";
+
+    /// Time spent querying the shared KV cache (Mooncake)
+    pub const SHARED_CACHE_QUERY_MS: &str = "overhead_shared_cache_query_ms";
+
+    /// Total shared cache failures (query and subscriber failures)
+    pub const SHARED_CACHE_ERRORS_TOTAL: &str = "shared_cache_errors_total";
 }
 
-/// Router request metrics (component-scoped aggregate histograms + counter)
+/// Router request metrics (component-scoped aggregate histograms + counters)
 ///
 /// These constants are the suffix portions of full metric names, combined with
 /// [`name_prefix::COMPONENT`] to form the complete name, e.g.
@@ -500,8 +651,22 @@ pub mod routing_overhead {
 ///
 /// ⚠️  Python codegen: Run gen-python-prometheus-names after changes
 pub mod router {
+    /// Total number of requests admitted by the router scheduler
+    pub const REQUESTS_STARTED_TOTAL: &str = "router_requests_started_total";
+
     /// Total number of requests processed by the router
     pub const REQUESTS_TOTAL: &str = "router_requests_total";
+
+    /// Total number of remote indexer overlap queries that failed
+    pub const REMOTE_INDEXER_QUERY_FAILURES_TOTAL: &str =
+        "router_remote_indexer_query_failures_total";
+
+    /// Total number of remote indexer routing-decision writes that failed
+    pub const REMOTE_INDEXER_WRITE_FAILURES_TOTAL: &str =
+        "router_remote_indexer_write_failures_total";
+
+    /// Number of workers expected to publish KV events but missing query endpoints
+    pub const KV_EVENT_SOURCE_MISMATCH_WORKERS: &str = "router_kv_event_source_mismatch_workers";
 
     /// Time to first token observed at the router (seconds)
     pub const TIME_TO_FIRST_TOKEN_SECONDS: &str = "router_time_to_first_token_seconds";
@@ -514,16 +679,62 @@ pub mod router {
 
     /// Output sequence length in tokens observed at the router
     pub const OUTPUT_SEQUENCE_TOKENS: &str = "router_output_sequence_tokens";
+
+    /// Predicted KV cache hit rate at routing time (0.0-1.0)
+    pub const KV_HIT_RATE: &str = "router_kv_hit_rate";
+
+    /// Raw cached prefix tokens on the best eligible worker (counter, per routing attempt)
+    pub const KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL: &str =
+        "router_kv_best_eligible_cached_prefix_tokens_total";
+
+    /// Raw cached prefix tokens on the selected worker and DP rank (counter)
+    pub const KV_SELECTED_CACHED_PREFIX_TOKENS_TOTAL: &str =
+        "router_kv_selected_cached_prefix_tokens_total";
+
+    /// Backend-reported cache-hit tokens (counter)
+    pub const KV_WORKER_REUSED_TOKENS_TOTAL: &str = "router_kv_worker_reused_tokens_total";
+
+    /// Shared cache hit rate (0.0-1.0): fraction of request blocks found in shared cache
+    pub const SHARED_CACHE_HIT_RATE: &str = "router_shared_cache_hit_rate";
+
+    /// Shared cache blocks beyond device overlap for the selected worker
+    pub const SHARED_CACHE_BEYOND_BLOCKS: &str = "router_shared_cache_beyond_blocks";
+
+    /// Scheduler selections with less overlap than another eligible worker
+    pub const NON_MAX_OVERLAP_SELECTIONS_TOTAL: &str = "router_non_max_overlap_selections_total";
+
+    /// Effective KV overlap blocks lost by non-max-overlap selections
+    pub const OVERLAP_BLOCKS_LOST: &str = "router_overlap_blocks_lost";
+
+    /// Whether the router currently has a worker/dp_rank registered (1 = registered)
+    pub const WORKER_REGISTERED: &str = "router_worker_registered";
 }
 
 /// Frontend pipeline stage and event-loop metrics
 pub mod frontend_perf {
     /// Per-stage latency histogram (label: stage = preprocess|route|transport_roundtrip|postprocess)
     pub const STAGE_DURATION_SECONDS: &str = "stage_duration_seconds";
+    /// Per-stage inflight request gauge (labels: stage, phase)
+    /// Tracks how many requests are currently in each pipeline stage.
+    /// Phase values: "prefill", "decode", "aggregated" (for route/dispatch); empty for preprocess.
+    pub const STAGE_REQUESTS: &str = "stage_requests";
+
+    /// Stage label values for STAGE_REQUESTS and STAGE_DURATION_SECONDS.
+    pub const STAGE_PREPROCESS: &str = "preprocess";
+    pub const STAGE_ROUTE: &str = "route";
+    pub const STAGE_DISPATCH: &str = "dispatch";
     /// Tokenization time in preprocessor
     pub const TOKENIZE_SECONDS: &str = "tokenize_seconds";
     /// Template application time in preprocessor
     pub const TEMPLATE_SECONDS: &str = "template_seconds";
+    /// L1 tokenizer cache hits (cumulative); enabled unless DYN_TOKENIZER_CACHE=0
+    pub const TOKENIZER_CACHE_HITS_TOTAL: &str = "tokenizer_cache_hits_total";
+    /// L1 tokenizer cache misses (cumulative); enabled unless DYN_TOKENIZER_CACHE=0
+    pub const TOKENIZER_CACHE_MISSES_TOTAL: &str = "tokenizer_cache_misses_total";
+    /// Tokens returned from the L1 tokenizer prefix cache (cumulative, labeled by model)
+    pub const TOKENIZER_CACHE_CACHED_TOKENS_TOTAL: &str = "tokenizer_cache_cached_tokens_total";
+    /// Tokens freshly encoded after an L1 tokenizer prefix-cache lookup (cumulative, labeled by model)
+    pub const TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL: &str = "tokenizer_cache_uncached_tokens_total";
     /// Cumulative detokenization time (microseconds); pair with DETOKENIZE_TOKEN_COUNT
     pub const DETOKENIZE_TOTAL_US: &str = "detokenize_total_us";
     /// Total tokens detokenized; use rate(total_us)/rate(count) for per-token average
@@ -544,6 +755,7 @@ pub mod tokio_perf {
     pub const WORKER_LOCAL_QUEUE_DEPTH: &str = "worker_local_queue_depth";
     pub const WORKER_STEAL_COUNT_TOTAL: &str = "worker_steal_count_total";
     pub const WORKER_OVERFLOW_COUNT_TOTAL: &str = "worker_overflow_count_total";
+    pub const QUEUE_OVERLOAD_WARNINGS_TOTAL: &str = "queue_overload_warnings_total";
     pub const BLOCKING_THREADS: &str = "blocking_threads";
     pub const BLOCKING_IDLE_THREADS: &str = "blocking_idle_threads";
     pub const BLOCKING_QUEUE_DEPTH: &str = "blocking_queue_depth";
@@ -589,6 +801,9 @@ pub mod transport {
         pub const BYTES_RECEIVED_TOTAL: &str = "tcp_bytes_received_total";
         pub const ERRORS_TOTAL: &str = "tcp_errors_total";
         pub const SERVER_QUEUE_DEPTH: &str = "tcp_server_queue_depth";
+        /// Response-server accept failures that triggered a descriptor- or memory-exhaustion
+        /// backoff sleep; counts per failed accept, not per backoff episode
+        pub const ACCEPT_BACKOFF_TOTAL: &str = "tcp_accept_backoff_total";
     }
     pub mod nats {
         pub const ERRORS_TOTAL: &str = "nats_errors_total";
@@ -605,6 +820,18 @@ pub mod kvrouter {
 pub mod kv_publisher {
     /// Total number of raw events dropped by engines before reaching publisher (detected via event_id gaps)
     pub const ENGINES_DROPPED_EVENTS_TOTAL: &str = "kv_publisher_engines_dropped_events_total";
+
+    /// Total number of ZMQ KV events seen by the relay, labeled by stage and event type
+    pub const ZMQ_EVENTS_TOTAL: &str = "kv_publisher_zmq_events_total";
+
+    /// Total number of ZMQ KV events filtered before conversion, labeled by event type and reason
+    pub const ZMQ_FILTERED_EVENTS_TOTAL: &str = "kv_publisher_zmq_filtered_events_total";
+
+    /// Total number of ZMQ KV events dropped due to conversion issues, labeled by event type and reason
+    pub const ZMQ_CONVERSION_ISSUES_TOTAL: &str = "kv_publisher_zmq_conversion_issues_total";
+
+    /// Total number of suspicious-but-forwarded ZMQ KV events, labeled by event type and reason
+    pub const ZMQ_SUSPICIOUS_EVENTS_TOTAL: &str = "kv_publisher_zmq_suspicious_events_total";
 }
 
 /// Additional TRT-LLM worker metrics beyond what the engine natively provides.
@@ -635,6 +862,15 @@ pub mod trtllm_additional {
 
     /// KV cache transfer speed per request in GB/s
     pub const KV_TRANSFER_SPEED_GB_S: &str = "trtllm_kv_transfer_speed_gb_s";
+
+    /// Configured maximum number of TRT-LLM KV events buffered before older events are dropped
+    pub const KV_EVENT_BUFFER_CAPACITY: &str = "trtllm_kv_event_buffer_capacity";
+
+    /// Number of TRT-LLM KV events returned to Dynamo in one polling drain
+    pub const KV_EVENT_DRAIN_BATCH_SIZE: &str = "trtllm_kv_event_drain_batch_size";
+
+    /// Total number of missing TRT-LLM KV event IDs detected by Dynamo
+    pub const KV_EVENT_ID_GAP_EVENTS_TOTAL: &str = "trtllm_kv_event_id_gap_events_total";
 }
 
 // KV cache statistics metrics
@@ -644,12 +880,22 @@ pub mod kvstats {
 
     /// GPU cache usage as a percentage (0.0-1.0)
     pub const GPU_CACHE_USAGE_PERCENT: &str = "gpu_cache_usage_percent";
+
+    /// Prefix cache hit rate (0.0-1.0), portable across vLLM / SGLang / TRT-LLM
+    pub const KV_CACHE_HIT_RATE: &str = "kv_cache_hit_rate";
 }
 
 // Model information metrics
 pub mod model_info {
     /// Model load time in seconds
     pub const LOAD_TIME_SECONDS: &str = "model_load_time_seconds";
+}
+
+// Worker-lifecycle timing gauges. Set once per worker run by the framework, not by the engine.
+pub mod lifecycle {
+    pub const CLEANUP_TIME_SECONDS: &str = "cleanup_time_seconds";
+
+    pub const DRAIN_TIME_SECONDS: &str = "drain_time_seconds";
 }
 
 // Shared regex patterns for Prometheus sanitization
@@ -752,9 +998,15 @@ pub fn sanitize_frontend_prometheus_prefix(raw: &str) -> String {
 /// Builds a full component metric name by prepending the component prefix
 /// Sanitizes the metric name to ensure it's valid for Prometheus
 pub fn build_component_metric_name(metric_name: &str) -> String {
+    build_metric_name(name_prefix::COMPONENT, metric_name)
+}
+
+/// Builds a full metric name by prepending `prefix`
+/// Sanitizes the metric name to ensure it's valid for Prometheus
+pub(crate) fn build_metric_name(prefix: &str, metric_name: &str) -> String {
     let sanitized_name =
         sanitize_prometheus_name(metric_name).expect("metric name should be valid or sanitizable");
-    format!("{}_{}", name_prefix::COMPONENT, sanitized_name)
+    format!("{}_{}", prefix, sanitized_name)
 }
 
 /// Safely converts a u64 value to i64 for Prometheus metrics

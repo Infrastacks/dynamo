@@ -20,11 +20,9 @@ from typing import Any, List, Literal, Optional, Tuple, Union
 import msgspec
 import torch
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
-from pydantic_core import core_schema
 from typing_extensions import NotRequired
-from vllm.inputs.data import TokensPrompt
+from vllm.inputs import TokensPrompt  # noqa: F401
 from vllm.logprobs import PromptLogprobs
-from vllm.multimodal.inputs import MultiModalUUIDDict  # noqa: F401
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
@@ -55,20 +53,11 @@ class PrefillResponse(BaseModel):
 
 # Hack to override the type of multi_modal_data in TokensPrompt
 # as pydantic doesn't understand generic types
-# TokensPrompt is defined here: https://github.com/vllm-project/vllm/blob/a4c402a756fa3213caf9d2cde0e4ceb2d57727f2/vllm/inputs/data.py#L38
+# TokensPrompt is exported from vllm.inputs and implemented in vllm/inputs/llm.py.
 # multi_modal_data is defined here: https://github.com/vllm-project/vllm/blob/main/vllm/multimodal/inputs.py#L103
 # ModalityData is defined here: https://github.com/vllm-project/vllm/blob/main/vllm/multimodal/inputs.py#L80
 class PatchedTokensPrompt(TokensPrompt):
     multi_modal_data: NotRequired[Optional[Any]]  # type: ignore
-
-
-# Monkey-patch the SamplingParams type to add a dummy core schema so pydantic can validate it
-# Sampling params is a mspspec struct
-# SamplingParams is defined here: https://github.com/vllm-project/vllm/blob/a4c402a756fa3213caf9d2cde0e4ceb2d57727f2/vllm/sampling_params.py#L88
-
-SamplingParams.__get_pydantic_core_schema__ = classmethod(
-    lambda cls, source, handler: core_schema.any_schema()
-)
 
 
 class vLLMGenerateRequest(BaseModel):
@@ -163,6 +152,8 @@ class MultiModalRequest(BaseModel):
 class MultiModalInput(BaseModel):
     image_url: Optional[str] = None
     video_url: Optional[str] = None
+    # Frontend-decoded RGB descriptor, mutually exclusive with image_url.
+    image_decoded: Optional[dict[str, Any]] = None
 
 
 class MultiModalGroup(BaseModel):
@@ -185,6 +176,8 @@ class vLLMMultimodalRequest(vLLMGenerateRequest):
     # Add these fields for Qwen VL (mRoPE) decode-only worker
     image_grid_thw: Optional[List[List[int]]] = None
     embeddings_shape: Optional[List[int]] = None
+    # Opaque frontend-derived scope for encoded/decoded image caches.
+    image_cache_scope: Optional[str] = None
 
 
 class MyRequestOutput(BaseModel):

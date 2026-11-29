@@ -22,6 +22,7 @@ from common import (
     prepare_trace_dataset,
     resolve_tokenizer,
     setup_logger,
+    tag_requests_with_priority,
 )
 
 logger = setup_logger(__name__)
@@ -86,7 +87,7 @@ def run_concurrent_streams(
     """Launch concurrent aiperf subprocesses for each tier.
 
     Args:
-        tag_priority: If True, inject nvext.agent_hints.priority per tier.
+        tag_priority: If True, inject extra.nvext.agent_hints.priority per tier.
     """
     processes = []
     log_files = []
@@ -95,7 +96,10 @@ def run_concurrent_streams(
         os.makedirs(tier_dir, exist_ok=True)
 
         trace_path = os.path.join(tier_dir, "trace.jsonl")
-        write_trace_file(tier_requests[tier], trace_path)
+        requests = tier_requests[tier]
+        if tag_priority:
+            requests = tag_requests_with_priority(requests, priority)
+        write_trace_file(requests, trace_path)
 
         artifact_dir = os.path.join(tier_dir, "aiperf_artifacts")
         os.makedirs(artifact_dir, exist_ok=True)
@@ -110,13 +114,6 @@ def run_concurrent_streams(
             args.url,
         )
         cmd.extend(["--log-level", "WARNING", "--ui-type", "none"])
-        if tag_priority:
-            cmd.extend(
-                [
-                    "--extra-inputs",
-                    json.dumps({"nvext": {"agent_hints": {"priority": priority}}}),
-                ]
-            )
 
         log_path = os.path.join(tier_dir, "aiperf.log")
         log_file = open(log_path, "w")

@@ -10,15 +10,11 @@ use std::sync::Arc;
 
 /// Whether to use write-combined pinned allocations.
 ///
-/// Probed once at first use: returns `false` if `DYN_KVBM_DISABLE_WRITE_COMBINED`
-/// is set, or if a test allocation reveals the hardware does not support it
+/// Probed once at first use: returns `false` if a test allocation reveals the
+/// hardware does not support it
 /// (e.g. Grace Hopper / Blackwell with NVLink-C2C). Must be accessed only after
 /// a CUDA context has been bound to the current thread.
 static USE_WRITE_COMBINED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    if dynamo_config::env_is_truthy("DYN_KVBM_DISABLE_WRITE_COMBINED") {
-        tracing::debug!("DYN_KVBM_DISABLE_WRITE_COMBINED set; write-combined disabled");
-        return false;
-    }
     // Probe hardware support with a 1-byte test allocation.
     // SAFETY: called from an allocation path that has already bound a CUDA context.
     unsafe {
@@ -127,7 +123,7 @@ impl PinnedStorage {
         // Try NUMA-aware allocation unless explicitly disabled
         #[cfg(target_os = "linux")]
         let numa_ptr = if let Some(gpu_id) = device_id {
-            if !super::numa::is_numa_disabled() {
+            if super::numa::is_numa_enabled() {
                 match super::numa::worker_pool::NumaWorkerPool::global()
                     .allocate_pinned_for_gpu(len, gpu_id)
                 {

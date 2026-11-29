@@ -1,297 +1,234 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use dynamo_kv_router::RouterEventSink;
-use dynamo_kv_router::indexer::LocalKvIndexer;
-use dynamo_kv_router::protocols::*;
-use dynamo_runtime::transports::event_plane::EventPublisher;
-use dynamo_runtime::transports::nats::NatsQueue;
+use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
+use dynamo_kv_events::zmq_wire::{EventDedupFilter, EventDedupPolicy};
+use dynamo_kv_indexer::host::LocalKvIndexer;
 
-use crate::kv_router::KV_EVENT_SUBJECT;
+use crate::kv_router::metrics::kv_publisher_metrics;
 
-use super::{DEFAULT_MAX_BATCH_BLOCKS, kv_publisher_metrics};
+use super::DEFAULT_MAX_BATCH_BLOCKS;
+use super::batching::BatchingState;
+use super::sinks::{RouterEventBatchSink, emit};
 
-/// Accumulator for in-flight KV cache events that will be merged into a single
-/// [`RouterEvent`] before being forwarded to the event sink.
-#[derive(Debug)]
-pub(super) struct BatchingState {
-    pub(super) pending_removed: Option<KvCacheRemoveData>,
-    pub(super) pending_stored: Option<KvCacheStoreData>,
-    pub(super) next_publish_id: u64,
-    pub(super) last_dp_rank: u32,
-    pub(super) last_flush_time: Instant,
-}
-
-impl BatchingState {
-    pub(super) fn new() -> Self {
-        Self {
-            pending_removed: None,
-            pending_stored: None,
-            next_publish_id: 1,
-            last_dp_rank: 0,
-            last_flush_time: Instant::now(),
-        }
-    }
-
-    pub(super) fn has_pending(&self) -> bool {
-        self.pending_removed.is_some() || self.pending_stored.is_some()
-    }
-
-    pub(super) fn pending_block_count(&self) -> usize {
-        self.pending_removed
-            .as_ref()
-            .map(|r| r.block_hashes.len())
-            .unwrap_or(0)
-            + self
-                .pending_stored
-                .as_ref()
-                .map(|s| s.blocks.len())
-                .unwrap_or(0)
-    }
-
-    pub(super) fn record_flush_time(&mut self) {
-        self.last_flush_time = Instant::now();
-    }
-
-    pub(super) fn remaining_timeout(&self, timeout_ms: u64) -> Duration {
-        let timeout = Duration::from_millis(timeout_ms);
-        let elapsed = self.last_flush_time.elapsed();
-        if elapsed >= timeout {
-            Duration::ZERO
-        } else {
-            timeout - elapsed
-        }
-    }
-
-    pub(super) fn is_timeout_elapsed(&self, timeout_ms: u64) -> bool {
-        self.remaining_timeout(timeout_ms) == Duration::ZERO
-    }
-
-    async fn flush<P: RouterEventSink + Send + Sync + 'static>(
-        &mut self,
-        publisher: &P,
-        local_indexer: &Option<Arc<LocalKvIndexer>>,
-        worker_id: u64,
-    ) {
-        if !self.has_pending() {
-            return;
-        }
-        let id = self.next_publish_id;
-        let dp_rank = self.last_dp_rank;
-        if let Some(data) = self.pending_removed.take() {
-            emit(
-                publisher,
-                local_indexer,
-                worker_id,
-                KvCacheEvent {
-                    event_id: id,
-                    data: KvCacheEventData::Removed(data),
-                    dp_rank,
-                },
-            )
-            .await;
-        }
-        if let Some(data) = self.pending_stored.take() {
-            emit(
-                publisher,
-                local_indexer,
-                worker_id,
-                KvCacheEvent {
-                    event_id: id,
-                    data: KvCacheEventData::Stored(data),
-                    dp_rank,
-                },
-            )
-            .await;
-        }
-        self.next_publish_id += 1;
-        self.record_flush_time();
-    }
-}
-
-pub(super) struct EventPlanePublisher(pub(super) EventPublisher);
-
-impl RouterEventSink for EventPlanePublisher {
-    fn publish_event(&self, event: &RouterEvent) -> impl Future<Output = Result<()>> + Send {
-        self.0.publish(event)
-    }
-}
-
-pub(super) struct JetStreamPublisher(pub(super) NatsQueue);
-
-impl RouterEventSink for JetStreamPublisher {
-    fn publish_event(&self, event: &RouterEvent) -> impl Future<Output = Result<()>> + Send {
-        NatsQueue::publish_event(&self.0, KV_EVENT_SUBJECT, event)
-    }
-}
-
-async fn emit<P: RouterEventSink>(
-    publisher: &P,
-    local_indexer: &Option<Arc<LocalKvIndexer>>,
-    worker_id: u64,
-    event: KvCacheEvent,
-) {
-    let router_event = RouterEvent::new(worker_id, event);
-    if let Some(indexer) = local_indexer
-        && let Err(e) = indexer.apply_event_with_buffer(router_event.clone()).await
-    {
-        tracing::warn!(worker_id, error = %e, "Failed to apply event to local indexer");
-    }
-    if let Err(e) = publisher.publish_event(&router_event).await {
-        tracing::error!(worker_id, error = %e, "Failed to publish event");
-    }
-}
-
-pub(super) async fn run_event_processor_loop<P: RouterEventSink + Send + Sync + 'static>(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
     publisher: P,
     worker_id: u64,
     cancellation_token: CancellationToken,
-    mut rx: mpsc::UnboundedReceiver<PlacementEvent>,
+    mut rx: mpsc::UnboundedReceiver<super::PublisherInput>,
     local_indexer: Option<Arc<LocalKvIndexer>>,
     timeout_ms: Option<u64>,
     max_batch_blocks: usize,
+    worker_dedup_policy: EventDedupPolicy,
 ) {
-    let mut batching_state = BatchingState::new();
+    let mut batching_state = BatchingState::new(max_batch_blocks, worker_dedup_policy);
+    let mut dedup = EventDedupFilter::new();
     let mut last_raw_input_id: Option<u64> = None;
 
     loop {
         tokio::select! {
             _ = cancellation_token.cancelled() => {
                 tracing::info!("KV Event source received cancellation signal");
-                batching_state.flush(&publisher, &local_indexer, worker_id).await;
+                let mut output = Vec::new();
+                batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
+                publish_output(&publisher, worker_id, &output).await;
                 break;
             }
-            event = rx.recv() => {
-                let Some(placement_event) = event else {
+            event_batch = rx.recv() => {
+                let Some(event_batch) = event_batch else {
                     tracing::debug!("Event processor channel closed.");
-                    batching_state.flush(&publisher, &local_indexer, worker_id).await;
+                    let mut output = Vec::new();
+                    batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
+                    publish_output(&publisher, worker_id, &output).await;
                     break;
                 };
+                let event_batch = match event_batch {
+                    super::PublisherInput::Events(events) => events,
+                    super::PublisherInput::Barrier(done) => {
+                        let mut output = Vec::new();
+                        batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
+                        // Recovery applies events like live ingestion, then waits for the index to finish them.
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancellation_token.cancelled() => Err(anyhow::anyhow!("KV event publisher cancelled during recovery")),
+                            result = flush_local_indexer(&local_indexer) => result,
+                        };
+                        if let Err(error) = &result {
+                            if cancellation_token.is_cancelled() {
+                                tracing::debug!(%error, "KV recovery barrier cancelled");
+                            } else {
+                                tracing::error!(%error, "KV recovery barrier failed; stopping KV event publisher");
+                            }
+                        }
+                        let has_failed = result.is_err();
+                        let _ = done.send(result);
+                        if has_failed {
+                            // Keep the shared token alive so the listener can report the failure.
+                            break;
+                        }
+                        publish_output(&publisher, worker_id, &output).await;
+                        continue;
+                    }
+                };
+                let mut output = Vec::new();
 
-                let raw_event_id = placement_event.event.event_id;
-                if let Some(last_id) = last_raw_input_id
-                    && raw_event_id > last_id + 1
-                {
-                    let gap = raw_event_id - last_id - 1;
-                    tracing::warn!(
-                        worker_id,
-                        last_raw_input_id = last_id,
-                        raw_event_id,
-                        gap,
-                        "Input event gap detected: raw events dropped before batching"
-                    );
-                    if let Some(metrics) = kv_publisher_metrics() {
-                        metrics.increment_engines_dropped_events(worker_id, gap);
-                    } else {
+                // Process the complete source list before returning to `select!` so
+                // another channel item, the timeout, or cancellation cannot split it.
+                'event_batch: for placement_event in event_batch {
+                    let raw_event_id = placement_event.event.event_id;
+                    if let Some(last_id) = last_raw_input_id
+                        && raw_event_id > last_id + 1
+                    {
+                        let gap = raw_event_id - last_id - 1;
                         tracing::warn!(
                             worker_id,
+                            last_raw_input_id = last_id,
+                            raw_event_id,
                             gap,
-                            "Failed to record dropped events metric: metrics not initialized"
+                            "Input event gap detected: raw events dropped before batching"
                         );
+                        if let Some(metrics) = kv_publisher_metrics() {
+                            metrics.increment_engines_dropped_events(gap);
+                        } else {
+                            tracing::warn!(
+                                worker_id,
+                                gap,
+                                "Failed to record dropped events metric: metrics not initialized"
+                            );
+                        }
                     }
-                }
-                last_raw_input_id = Some(raw_event_id);
+                    last_raw_input_id = Some(raw_event_id);
 
-                if !placement_event.placement.is_local_gpu() {
+                    let storage_tier = placement_event.placement.tier;
+                    let residency_domain = placement_event.placement.residency_domain;
                     tracing::trace!(
+                        "Event processor for worker_id {} processing event: {:?}",
                         worker_id,
-                        ?placement_event.placement,
-                        event_id = placement_event.event.event_id,
-                        "Skipping non-local-GPU placement event"
+                        placement_event.event.data
                     );
-                    continue;
+
+                    match &placement_event.event.data {
+                        KvCacheEventData::Removed(_) | KvCacheEventData::Stored(_) => {
+                            batching_state
+                                .push(
+                                    placement_event,
+                                    &local_indexer,
+                                    worker_id,
+                                    &mut dedup,
+                                    &mut output,
+                                )
+                                .await;
+                        }
+                        KvCacheEventData::Cleared => {
+                            batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
+                            let event = placement_event.event;
+                            dedup.clear_rank_domain(
+                                event.dp_rank,
+                                residency_domain,
+                                batching_state.dedup_policy(residency_domain),
+                            );
+                            let applied = emit(
+                                &local_indexer,
+                                worker_id,
+                                storage_tier,
+                                residency_domain,
+                                KvCacheEvent {
+                                    event_id: batching_state.next_publish_id,
+                                    data: KvCacheEventData::Cleared,
+                                    dp_rank: event.dp_rank,
+                                },
+                                None,
+                                &mut output,
+                            )
+                            .await;
+                            if !applied {
+                                output.pop();
+                                tracing::error!(
+                                    worker_id,
+                                    dp_rank = event.dp_rank,
+                                    ?residency_domain,
+                                    "Fencing KV event publisher after local reset failure"
+                                );
+                                // NOTE: This token owns the publisher's discovery and recovery
+                                // advertisement too. Once the local reset barrier fails, withdrawing
+                                // the complete source is the only safe way to avoid advertising a
+                                // cursor whose local snapshot has diverged.
+                                cancellation_token.cancel();
+                                break 'event_batch;
+                            }
+                            batching_state.next_publish_id = batching_state
+                                .next_publish_id
+                                .checked_add(1)
+                                .expect("KV event publisher outbound cursor exhausted");
+                        }
+                    }
                 }
 
-                let event = placement_event.event;
-                tracing::trace!(
-                    "Event processor for worker_id {} processing event: {:?}",
-                    worker_id,
-                    event.data
-                );
-
-                let dp_rank_changed =
-                    batching_state.has_pending() && event.dp_rank != batching_state.last_dp_rank;
-
-                match event.data {
-                    KvCacheEventData::Removed(data) => {
-                        if batching_state.pending_stored.is_some() || dp_rank_changed {
-                            batching_state.flush(&publisher, &local_indexer, worker_id).await;
-                        }
-                        match &mut batching_state.pending_removed {
-                            Some(pending) => pending.block_hashes.extend(data.block_hashes),
-                            None => {
-                                batching_state.pending_removed = Some(data);
-                            }
-                        }
-                    }
-                    KvCacheEventData::Stored(data) => {
-                        let should_flush = dp_rank_changed
-                            || batching_state.pending_removed.is_some()
-                            || batching_state.pending_stored.as_ref().is_some_and(|p| {
-                                data.parent_hash != p.blocks.last().map(|b| b.block_hash)
-                            });
-                        if should_flush {
-                            batching_state.flush(&publisher, &local_indexer, worker_id).await;
-                        }
-                        match &mut batching_state.pending_stored {
-                            Some(pending) => pending.blocks.extend(data.blocks),
-                            None => {
-                                batching_state.pending_stored = Some(data);
-                            }
-                        }
-                    }
-                    KvCacheEventData::Cleared => {
-                        batching_state.flush(&publisher, &local_indexer, worker_id).await;
-                        emit(
-                            &publisher,
-                            &local_indexer,
-                            worker_id,
-                            KvCacheEvent {
-                                event_id: batching_state.next_publish_id,
-                                data: KvCacheEventData::Cleared,
-                                dp_rank: event.dp_rank,
-                            },
-                        )
-                        .await;
-                        batching_state.next_publish_id += 1;
-                    }
-                }
-
-                batching_state.last_dp_rank = event.dp_rank;
-
+                // Without a timeout, flush the compatible tail at the native-list
+                // boundary. With a timeout, retain it for possible cross-list batching.
                 if batching_state.has_pending()
-                    && (timeout_ms.is_none_or(|ms| batching_state.is_timeout_elapsed(ms))
-                        || batching_state.pending_block_count() > max_batch_blocks)
+                    && match timeout_ms {
+                        None => true,
+                        Some(ms) => batching_state.is_timeout_elapsed(ms),
+                    }
                 {
-                    batching_state.flush(&publisher, &local_indexer, worker_id).await;
+                    batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
                 }
+                publish_output(&publisher, worker_id, &output).await;
             }
             _ = tokio::time::sleep(
                 timeout_ms
                     .map(|ms| batching_state.remaining_timeout(ms))
                     .unwrap_or(Duration::from_secs(3600))
             ), if timeout_ms.is_some() && batching_state.has_pending() => {
-                batching_state.flush(&publisher, &local_indexer, worker_id).await;
+                let mut output = Vec::new();
+                batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
+                publish_output(&publisher, worker_id, &output).await;
             }
         }
     }
 }
 
-pub(super) async fn start_event_processor<P: RouterEventSink + Send + Sync + 'static>(
+async fn flush_local_indexer(local_indexer: &Option<Arc<LocalKvIndexer>>) -> anyhow::Result<()> {
+    let indexer = local_indexer
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("KV recovery requires a local indexer"))?;
+    Ok(indexer.flush_and_wait().await?)
+}
+
+async fn publish_output<P: RouterEventBatchSink>(
+    publisher: &P,
+    worker_id: u64,
+    output: &[RouterEvent],
+) {
+    if output.is_empty() {
+        return;
+    }
+    if let Err(e) = publisher.publish_events(output).await {
+        tracing::error!(
+            worker_id,
+            attempted_event_count = output.len(),
+            error = %e,
+            "One or more KV event publishes failed"
+        );
+    }
+}
+
+pub(super) async fn start_event_processor<P: RouterEventBatchSink + 'static>(
     publisher: P,
     worker_id: u64,
     cancellation_token: CancellationToken,
-    rx: mpsc::UnboundedReceiver<PlacementEvent>,
+    rx: mpsc::UnboundedReceiver<super::PublisherInput>,
     local_indexer: Option<Arc<LocalKvIndexer>>,
     batching_timeout_ms: Option<u64>,
+    worker_dedup_policy: EventDedupPolicy,
 ) {
     run_event_processor_loop(
         publisher,
@@ -301,26 +238,7 @@ pub(super) async fn start_event_processor<P: RouterEventSink + Send + Sync + 'st
         local_indexer,
         batching_timeout_ms,
         DEFAULT_MAX_BATCH_BLOCKS,
-    )
-    .await
-}
-
-pub(super) async fn start_event_processor_jetstream(
-    publisher: NatsQueue,
-    worker_id: u64,
-    cancellation_token: CancellationToken,
-    rx: mpsc::UnboundedReceiver<PlacementEvent>,
-    local_indexer: Option<Arc<LocalKvIndexer>>,
-    batching_timeout_ms: Option<u64>,
-) {
-    run_event_processor_loop(
-        JetStreamPublisher(publisher),
-        worker_id,
-        cancellation_token,
-        rx,
-        local_indexer,
-        batching_timeout_ms,
-        DEFAULT_MAX_BATCH_BLOCKS,
+        worker_dedup_policy,
     )
     .await
 }

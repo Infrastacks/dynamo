@@ -7,15 +7,19 @@ rustflags = ["--cfg", "tokio_unstable"]
 
 # Target Haswell (2013) era+ machines. That gets us AVX-2
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=x86-64-v3", "--cfg", "tokio_unstable"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "force-frame-pointers=yes", "--cfg", "tokio_unstable"]
 
 # Target Graviton 2 / Ampere Altra + machines. NEON vector, and LSE atomics.
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-cpu=neoverse-n1", "--cfg", "tokio_unstable"]
+rustflags = ["-C", "target-cpu=neoverse-n1", "-C", "force-frame-pointers=yes", "--cfg", "tokio_unstable"]
 
 # Static-link pcre2 C library (used by the fastokens tokenizer crate).
 # Without this, pcre2-sys tries to find a system libpcre2 via pkg-config,
 # which breaks Docker builds and bundles a .so into the Python wheel.
 [env]
 PCRE2_SYS_STATIC = "1"
-
+# Utoipa's default UI predates OpenAPI 3.2. This release loads the document;
+# rendering itemSchema remains limited (swagger-api/swagger-ui#11065).
+SWAGGER_UI_DOWNLOAD_URL = { value = "https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.33.1.zip", force = true }
+# Build jemalloc for 64 KiB pages so one aarch64 sidecar runs on 4, 16 and 64 KiB page kernels.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = { value = "16", force = true }

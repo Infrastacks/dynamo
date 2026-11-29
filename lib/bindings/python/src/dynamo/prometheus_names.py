@@ -23,6 +23,15 @@ Usage (both patterns supported):
     from dynamo.prometheus_names import frontend_service, work_handler
     print(frontend_service.REQUESTS_TOTAL)  # "requests_total"
     print(work_handler.ERRORS_TOTAL)  # "errors_total"
+
+Nested Rust modules become nested classes, so the Python path matches the Rust path:
+    from dynamo.prometheus_names import transport, frontend_service
+    print(transport.tcp.ERRORS_TOTAL)  # "tcp_errors_total"
+    print(transport.nats.ERRORS_TOTAL)  # "nats_errors_total"
+
+    # Nested classes also carry label *values*, not just metric names
+    print(frontend_service.operation.TOKENIZE)  # "tokenize"
+    print(frontend_service.error_type.VALIDATION)  # "validation"
 """
 
 from __future__ import annotations
@@ -47,10 +56,26 @@ class frontend_perf:
 
     # Per-stage latency histogram (label: stage = preprocess|route|transport_roundtrip|postprocess)
     STAGE_DURATION_SECONDS = "stage_duration_seconds"
+    # Per-stage inflight request gauge (labels: stage, phase)
+    # Tracks how many requests are currently in each pipeline stage.
+    # Phase values: "prefill", "decode", "aggregated" (for route/dispatch); empty for preprocess.
+    STAGE_REQUESTS = "stage_requests"
+    # Stage label values for STAGE_REQUESTS and STAGE_DURATION_SECONDS.
+    STAGE_PREPROCESS = "preprocess"
+    STAGE_ROUTE = "route"
+    STAGE_DISPATCH = "dispatch"
     # Tokenization time in preprocessor
     TOKENIZE_SECONDS = "tokenize_seconds"
     # Template application time in preprocessor
     TEMPLATE_SECONDS = "template_seconds"
+    # L1 tokenizer cache hits (cumulative); enabled unless DYN_TOKENIZER_CACHE=0
+    TOKENIZER_CACHE_HITS_TOTAL = "tokenizer_cache_hits_total"
+    # L1 tokenizer cache misses (cumulative); enabled unless DYN_TOKENIZER_CACHE=0
+    TOKENIZER_CACHE_MISSES_TOTAL = "tokenizer_cache_misses_total"
+    # Tokens returned from the L1 tokenizer prefix cache (cumulative, labeled by model)
+    TOKENIZER_CACHE_CACHED_TOKENS_TOTAL = "tokenizer_cache_cached_tokens_total"
+    # Tokens freshly encoded after an L1 tokenizer prefix-cache lookup (cumulative, labeled by model)
+    TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL = "tokenizer_cache_uncached_tokens_total"
     # Cumulative detokenization time (microseconds); pair with DETOKENIZE_TOKEN_COUNT
     DETOKENIZE_TOTAL_US = "detokenize_total_us"
     # Total tokens detokenized; use rate(total_us)/rate(count) for per-token average
@@ -66,13 +91,44 @@ class frontend_service:
 
     # Environment variable that overrides the default metric prefix
     METRICS_PREFIX_ENV = "DYN_METRICS_PREFIX"
+    # Whether the frontend can route at least one inference request for a model
+    MODEL_READY = "model_ready"
+    # Number of discovered physical workers by router admission state
+    ROUTER_WORKERS = "router_workers"
+    # Current router admission state and reason for a discovered worker
+    ROUTER_WORKER_STATE = "router_worker_state"
     # Total number of LLM requests processed
     REQUESTS_TOTAL = "requests_total"
+    # Total number of LLM requests accepted by the frontend handler
+    REQUESTS_STARTED_TOTAL = "requests_started_total"
+    # Admitted requests that have not produced an output token.
+    AWAITING_FIRST_TOKEN_REQUESTS = "awaiting_first_token_requests"
+    # Known prompt tokens in inflight requests, labeled by state.
+    INFLIGHT_INPUT_TOKENS = "inflight_input_tokens"
+    # Total known input tokens of admitted requests.
+    INPUT_TOKENS_TOTAL = "input_tokens_total"
+    # Questions per admitted System One request.
+    SYSTEMONE_QUESTIONS = "systemone_questions"
+    # Expanded prompt tokens per admitted System One request.
+    SYSTEMONE_INPUT_TOKENS = "systemone_input_tokens"
+    # Requested candidate token IDs per admitted System One request.
+    SYSTEMONE_CANDIDATE_IDS = "systemone_candidate_ids"
+    # Cached prompt tokens reported by a completed System One branch.
+    SYSTEMONE_CACHED_TOKENS = "systemone_cached_tokens"
+    # Total question branches admitted for System One dispatch.
+    SYSTEMONE_ADMITTED_BRANCHES_TOTAL = "systemone_admitted_branches_total"
+    # Duration of a System One execution phase in seconds.
+    SYSTEMONE_PHASE_SECONDS = "systemone_phase_seconds"
+    # Total number of terminal semantic request failures.
+    FAILURES_TOTAL = "failures_total"
     # Number of requests waiting in HTTP queue before receiving the first response (gauge)
     QUEUED_REQUESTS = "queued_requests"
     # Number of inflight/concurrent requests going to the engine (vLLM, SGLang, ...)
     # Note: This is a gauge metric (current state) that can go up and down, so no _total suffix
     INFLIGHT_REQUESTS = "inflight_requests"
+    # Number of requests currently being handled by the frontend, from HTTP handler
+    # entry to response completion. Clearer name for what inflight_requests measures.
+    ACTIVE_REQUESTS = "active_requests"
     # Number of disconnected clients (gauge that can go up and down)
     DISCONNECTED_CLIENTS = "disconnected_clients"
     # Duration of LLM requests
@@ -83,6 +139,24 @@ class frontend_service:
     OUTPUT_SEQUENCE_TOKENS = "output_sequence_tokens"
     # Predicted KV cache hit rate at routing time (0.0-1.0)
     KV_HIT_RATE = "kv_hit_rate"
+    # Raw cached prefix tokens on the best eligible worker at selection (per routing attempt)
+    KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL = (
+        "kv_best_eligible_cached_prefix_tokens_total"
+    )
+    # Raw cached prefix tokens on the selected worker and DP rank at selection
+    KV_SELECTED_CACHED_PREFIX_TOKENS_TOTAL = "kv_selected_cached_prefix_tokens_total"
+    # Backend-reported cache-hit tokens
+    KV_WORKER_REUSED_TOKENS_TOTAL = "kv_worker_reused_tokens_total"
+    # Upper-bound estimation of KV cache transfer latency in disaggregated serving (seconds)
+    KV_TRANSFER_ESTIMATED_LATENCY_SECONDS = "kv_transfer_estimated_latency_seconds"
+    # Shared cache hit rate (0.0-1.0): fraction of request blocks found in shared cache
+    SHARED_CACHE_HIT_RATE = "shared_cache_hit_rate"
+    # Shared cache blocks beyond device overlap for the selected worker
+    SHARED_CACHE_BEYOND_BLOCKS = "shared_cache_beyond_blocks"
+    # Scheduler selections with less overlap than another eligible worker
+    NON_MAX_OVERLAP_SELECTIONS_TOTAL = "non_max_overlap_selections_total"
+    # Effective KV overlap blocks lost by non-max-overlap selections
+    OVERLAP_BLOCKS_LOST = "overlap_blocks_lost"
     # Number of cached tokens (prefix cache hits) per request
     CACHED_TOKENS = "cached_tokens"
     # Tokenizer latency in milliseconds
@@ -93,6 +167,18 @@ class frontend_service:
     TIME_TO_FIRST_TOKEN_SECONDS = "time_to_first_token_seconds"
     # Inter-token latency in seconds
     INTER_TOKEN_LATENCY_SECONDS = "inter_token_latency_seconds"
+    # End-to-end latency of an OpenAI `/v1/embeddings` request, in seconds.
+    # Separate from `REQUEST_DURATION_SECONDS` so its buckets can be sized for
+    # pooling-model latencies (sub-second) without sacrificing resolution.
+    EMBEDDING_LATENCY_SECONDS = "embedding_latency_seconds"
+    # Number of `image_url` content parts per request (histogram)
+    IMAGES_PER_REQUEST = "images_per_request"
+    # Number of `video_url` content parts per request (histogram)
+    VIDEOS_PER_REQUEST = "videos_per_request"
+    # Number of `audio_url` content parts per request (histogram)
+    AUDIO_PER_REQUEST = "audio_per_request"
+    # Calculated image-placeholder token count per image-bearing request (histogram)
+    IMAGE_TOKENS_PER_REQUEST = "image_tokens_per_request"
     # Model configuration metrics
     # Runtime config metrics (from ModelRuntimeConfig):
     # Total KV blocks available for a worker serving the model
@@ -110,12 +196,26 @@ class frontend_service:
     MODEL_MIGRATION_LIMIT = "model_migration_limit"
     # Total number of request migrations due to worker unavailability
     MODEL_MIGRATION_TOTAL = "model_migration_total"
+    # Time from detecting a migratable failure until recovery, terminal failure, or cancellation
+    MODEL_MIGRATION_DURATION_SECONDS = "model_migration_duration_seconds"
+    # Total number of times migration was disabled because the sequence length
+    # exceeded the configured max_seq_len limit
+    MODEL_MIGRATION_MAX_SEQ_LEN_EXCEEDED_TOTAL = (
+        "model_migration_max_seq_len_exceeded_total"
+    )
+    # Total number of request cancellations
+    MODEL_CANCELLATION_TOTAL = "model_cancellation_total"
+    # Total number of requests rejected due to resource exhaustion
+    MODEL_REJECTION_TOTAL = "model_rejection_total"
     # Active decode blocks (KV cache blocks) per worker
     # Gauge metric tracking current KV cache block utilization for each worker
     WORKER_ACTIVE_DECODE_BLOCKS = "worker_active_decode_blocks"
     # Active prefill tokens per worker
     # Gauge metric tracking current queued prefill tokens for each worker
     WORKER_ACTIVE_PREFILL_TOKENS = "worker_active_prefill_tokens"
+    # Active requests booked per worker, labeled by request phase
+    # Gauge metric split into `prefill` (not yet marked prefill-complete) and `decode`
+    WORKER_ACTIVE_REQUESTS = "worker_active_requests"
     # Last observed time to first token per worker (in seconds)
     # Gauge metric tracking the most recent TTFT for each worker
     WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS = "worker_last_time_to_first_token_seconds"
@@ -128,10 +228,95 @@ class frontend_service:
     WORKER_LAST_INTER_TOKEN_LATENCY_SECONDS = "worker_last_inter_token_latency_seconds"
     # Number of requests pending in the router's scheduler queue (gauge per worker_type)
     ROUTER_QUEUE_PENDING_REQUESTS = "router_queue_pending_requests"
+    # Number of replicas allocated for a LoRA adapter (gauge per LoRA)
+    LORA_REPLICA_FACTOR = "lora_replica_factor"
+    # Whether a LoRA adapter is actively receiving traffic (1=active, 0=inactive)
+    LORA_IS_ACTIVE = "lora_is_active"
+    # Estimated load (windowed request count) for a LoRA adapter
+    LORA_ESTIMATED_LOAD = "lora_estimated_load"
+    # Raw arrival count (windowed rate counter) for a LoRA adapter
+    LORA_RAW_ARRIVAL_COUNT = "lora_raw_arrival_count"
+    # Number of in-flight (active) requests for a LoRA adapter
+    LORA_ACTIVE_REQUESTS = "lora_active_requests"
+    # Total LoRA loads (new placements) this controller tick
+    LORA_CHURN_LOADS_TOTAL = "lora_churn_loads_total"
+    # Total LoRA unloads (removed placements) this controller tick
+    LORA_CHURN_UNLOADS_TOTAL = "lora_churn_unloads_total"
+    # MCF solver overflow count (unplaceable replicas)
+    LORA_OVERFLOW_COUNT = "lora_overflow_count"
     # Label name for the type of migration
     MIGRATION_TYPE_LABEL = "migration_type"
+    # Label name for the outcome of a migration
+    MIGRATION_OUTCOME_LABEL = "outcome"
     # Label name for tokenizer operation
     OPERATION_LABEL = "operation"
+
+    class error_type:
+        """Error type label values for fine-grained error classification"""
+
+        # No error (used for successful requests)
+        NONE = ""
+        # Client validation error (4xx with "Validation:" prefix)
+        VALIDATION = "validation"
+        # Model or resource not found (404)
+        NOT_FOUND = "not_found"
+        # Service overloaded or rate limited (429 or 529)
+        OVERLOAD = "overload"
+        # Service unavailable because no backend worker can serve the request
+        UNAVAILABLE = "unavailable"
+        # Request cancelled by client or timeout
+        CANCELLED = "cancelled"
+        # Backend accepted the request but stopped responding (response inactivity timeout)
+        RESPONSE_TIMEOUT = "response_timeout"
+        # Internal server error (500 and other unexpected errors)
+        INTERNAL = "internal"
+        # Feature not implemented (501)
+        NOT_IMPLEMENTED = "not_implemented"
+        # Media refused by a frontend serving a text-only model
+        # (`--reject-media`)
+        UNSUPPORTED_MODALITY = "unsupported_modality"
+
+    class migration_outcome:
+        """Migration outcome label values"""
+
+        # Migration recovered on another worker
+        SUCCESS = "success"
+        # Migration ended without recovery
+        FAILURE = "failure"
+        # Migration ended because the request was cancelled
+        CANCELLED = "cancelled"
+
+    class migration_type:
+        """Migration type label values"""
+
+        # Migration during initial stream creation (NoResponders error)
+        NEW_REQUEST = "new_request"
+        # Migration during ongoing request (stream disconnected)
+        ONGOING_REQUEST = "ongoing_request"
+
+    class operation:
+        """Operation label values for tokenizer latency metric"""
+
+        # Tokenization operation
+        TOKENIZE = "tokenize"
+        # Detokenization operation
+        DETOKENIZE = "detokenize"
+
+    class request_type:
+        """Request type label values"""
+
+        # Value for streaming requests
+        STREAM = "stream"
+        # Value for unary requests
+        UNARY = "unary"
+
+    class status:
+        """Status label values"""
+
+        # Value for successful requests
+        SUCCESS = "success"
+        # Value for failed requests
+        ERROR = "error"
 
 
 class kv_publisher:
@@ -139,41 +324,14 @@ class kv_publisher:
 
     # Total number of raw events dropped by engines before reaching publisher (detected via event_id gaps)
     ENGINES_DROPPED_EVENTS_TOTAL = "kv_publisher_engines_dropped_events_total"
-
-
-class kvbm:
-    """KVBM"""
-
-    # The number of offload blocks from device to host
-    OFFLOAD_BLOCKS_D2H = "offload_blocks_d2h"
-    # The number of offload blocks from host to disk
-    OFFLOAD_BLOCKS_H2D = "offload_blocks_h2d"
-    # The number of offload blocks from device to disk (bypassing host memory)
-    OFFLOAD_BLOCKS_D2D = "offload_blocks_d2d"
-    # The number of onboard blocks from host to device
-    ONBOARD_BLOCKS_H2D = "onboard_blocks_h2d"
-    # The number of onboard blocks from disk to device
-    ONBOARD_BLOCKS_D2D = "onboard_blocks_d2d"
-    # The number of matched tokens
-    MATCHED_TOKENS = "matched_tokens"
-    # Host cache hit rate (0.0-1.0) from the sliding window
-    HOST_CACHE_HIT_RATE = "host_cache_hit_rate"
-    # Disk cache hit rate (0.0-1.0) from the sliding window
-    DISK_CACHE_HIT_RATE = "disk_cache_hit_rate"
-    # Object storage cache hit rate (0.0-1.0) from the sliding window
-    OBJECT_CACHE_HIT_RATE = "object_cache_hit_rate"
-    # Number of blocks offloaded from device to object storage
-    OFFLOAD_BLOCKS_D2O = "offload_blocks_d2o"
-    # Number of blocks onboarded from object storage to device
-    ONBOARD_BLOCKS_O2D = "onboard_blocks_o2d"
-    # Bytes transferred to object storage (offload)
-    OFFLOAD_BYTES_OBJECT = "offload_bytes_object"
-    # Bytes transferred from object storage (onboard)
-    ONBOARD_BYTES_OBJECT = "onboard_bytes_object"
-    # Number of failed object storage read operations (blocks)
-    OBJECT_READ_FAILURES = "object_read_failures"
-    # Number of failed object storage write operations (blocks)
-    OBJECT_WRITE_FAILURES = "object_write_failures"
+    # Total number of ZMQ KV events seen by the relay, labeled by stage and event type
+    ZMQ_EVENTS_TOTAL = "kv_publisher_zmq_events_total"
+    # Total number of ZMQ KV events filtered before conversion, labeled by event type and reason
+    ZMQ_FILTERED_EVENTS_TOTAL = "kv_publisher_zmq_filtered_events_total"
+    # Total number of ZMQ KV events dropped due to conversion issues, labeled by event type and reason
+    ZMQ_CONVERSION_ISSUES_TOTAL = "kv_publisher_zmq_conversion_issues_total"
+    # Total number of suspicious-but-forwarded ZMQ KV events, labeled by event type and reason
+    ZMQ_SUSPICIOUS_EVENTS_TOTAL = "kv_publisher_zmq_suspicious_events_total"
 
 
 class kvindexer:
@@ -201,6 +359,8 @@ class kvstats:
     TOTAL_BLOCKS = "total_blocks"
     # GPU cache usage as a percentage (0.0-1.0)
     GPU_CACHE_USAGE_PERCENT = "gpu_cache_usage_percent"
+    # Prefix cache hit rate (0.0-1.0), portable across vLLM / SGLang / TRT-LLM
+    KV_CACHE_HIT_RATE = "kv_cache_hit_rate"
 
 
 class labels:
@@ -227,10 +387,27 @@ class labels:
     # to ensure maximum compatibility with both OpenAI standard and engine-native tooling.
     # When a metric already has a label, injection does not overwrite it (original is preserved).
     MODEL_NAME = "model_name"
-    # Label for worker type (e.g., "aggregated", "prefill", "decode", "encoder", etc.)
+    # Label for worker type (e.g., "aggregated", "prefill", "decode", "encode", etc.)
     WORKER_TYPE = "worker_type"
+    # Label for where a booked request is in its lifecycle: "prefill" until it is
+    # marked prefill-complete, "decode" after. Distinct from `phase`, which names
+    # the serving leg ("aggregated", "prefill", "decode").
+    REQUEST_PHASE = "request_phase"
     # Label for router instance (discovery.instance_id() of the frontend)
     ROUTER_ID = "router_id"
+
+
+class lifecycle:
+    CLEANUP_TIME_SECONDS = "cleanup_time_seconds"
+    DRAIN_TIME_SECONDS = "drain_time_seconds"
+
+
+class metrics_merge:
+    """Metrics about merging a DistributedRuntime's registry tree into one gather"""
+
+    # Metric families skipped because their help or type conflicted with an
+    # earlier family of the same name
+    CONFLICTS_TOTAL = "merge_conflicts_total"
 
 
 class model_info:
@@ -239,25 +416,31 @@ class model_info:
 
 
 class name_prefix:
-    """Metric name prefixes used across the metrics system"""
+    """Metric name prefixes used across the metrics system."""
 
-    # Prefix for all Prometheus metric names.
+    # Prefix for component-scoped metrics, auto-labeled with namespace/endpoint.
     COMPONENT = "dynamo_component"
-    # Prefix for frontend service metrics
+    # Prefix for frontend HTTP service metrics (requests, TTFT, ITL, disconnects).
     FRONTEND = "dynamo_frontend"
-    # Prefix for KV router metrics (used with router_id label)
+    # Prefix for KV router instance metrics (carries `router_id` label).
     ROUTER = "dynamo_router"
-    # Prefix for request-plane (transport-agnostic) metrics at AddressedPushRouter
-    REQUEST_PLANE = "dynamo_request_plane"
-    # Prefix for tokio runtime metrics
-    TOKIO = "dynamo_tokio"
     # Prefix for standalone KV indexer metrics
     KVINDEXER = "dynamo_kvindexer"
-    # Prefix for transport-layer metrics (TCP / NATS)
+    # Prefix for request-plane metrics at AddressedPushRouter.
+    # Transport-agnostic: measures request lifecycle latency and concurrency
+    # (queue → send → roundtrip TTFT, inflight gauge).
+    REQUEST_PLANE = "dynamo_request_plane"
+    # Prefix for transport-layer metrics (TCP / NATS).
+    # Protocol-specific: measures wire-level health (bytes sent/received, error counts).
     TRANSPORT = "dynamo_transport"
     # Prefix for work-handler transport breakdown metrics (backend side)
     WORK_HANDLER = "dynamo_work_handler"
-    # Prefix for routing overhead metrics (raw Prometheus, not component-scoped)
+    # Prefix for tokio runtime metrics (poll times, queue depths, stalls).
+    TOKIO = "dynamo_tokio"
+    # Prefix for metrics about the metrics system itself (combined gathers).
+    METRICS = "dynamo_metrics"
+    # Prefix for per-phase routing overhead latency (hashing, scheduling).
+    # Raw Prometheus, not component-scoped.
     ROUTING_OVERHEAD = "dynamo_routing_overhead"
 
 
@@ -275,10 +458,18 @@ class request_plane:
 
 
 class router:
-    """Router request metrics (component-scoped aggregate histograms + counter)"""
+    """Router request metrics (component-scoped aggregate histograms + counters)"""
 
+    # Total number of requests admitted by the router scheduler
+    REQUESTS_STARTED_TOTAL = "router_requests_started_total"
     # Total number of requests processed by the router
     REQUESTS_TOTAL = "router_requests_total"
+    # Total number of remote indexer overlap queries that failed
+    REMOTE_INDEXER_QUERY_FAILURES_TOTAL = "router_remote_indexer_query_failures_total"
+    # Total number of remote indexer routing-decision writes that failed
+    REMOTE_INDEXER_WRITE_FAILURES_TOTAL = "router_remote_indexer_write_failures_total"
+    # Number of workers expected to publish KV events but missing query endpoints
+    KV_EVENT_SOURCE_MISMATCH_WORKERS = "router_kv_event_source_mismatch_workers"
     # Time to first token observed at the router (seconds)
     TIME_TO_FIRST_TOKEN_SECONDS = "router_time_to_first_token_seconds"
     # Average inter-token latency observed at the router (seconds)
@@ -287,6 +478,28 @@ class router:
     INPUT_SEQUENCE_TOKENS = "router_input_sequence_tokens"
     # Output sequence length in tokens observed at the router
     OUTPUT_SEQUENCE_TOKENS = "router_output_sequence_tokens"
+    # Predicted KV cache hit rate at routing time (0.0-1.0)
+    KV_HIT_RATE = "router_kv_hit_rate"
+    # Raw cached prefix tokens on the best eligible worker (counter, per routing attempt)
+    KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL = (
+        "router_kv_best_eligible_cached_prefix_tokens_total"
+    )
+    # Raw cached prefix tokens on the selected worker and DP rank (counter)
+    KV_SELECTED_CACHED_PREFIX_TOKENS_TOTAL = (
+        "router_kv_selected_cached_prefix_tokens_total"
+    )
+    # Backend-reported cache-hit tokens (counter)
+    KV_WORKER_REUSED_TOKENS_TOTAL = "router_kv_worker_reused_tokens_total"
+    # Shared cache hit rate (0.0-1.0): fraction of request blocks found in shared cache
+    SHARED_CACHE_HIT_RATE = "router_shared_cache_hit_rate"
+    # Shared cache blocks beyond device overlap for the selected worker
+    SHARED_CACHE_BEYOND_BLOCKS = "router_shared_cache_beyond_blocks"
+    # Scheduler selections with less overlap than another eligible worker
+    NON_MAX_OVERLAP_SELECTIONS_TOTAL = "router_non_max_overlap_selections_total"
+    # Effective KV overlap blocks lost by non-max-overlap selections
+    OVERLAP_BLOCKS_LOST = "router_overlap_blocks_lost"
+    # Whether the router currently has a worker/dp_rank registered (1 = registered)
+    WORKER_REGISTERED = "router_worker_registered"
 
 
 class router_request:
@@ -310,6 +523,10 @@ class routing_overhead:
     SCHEDULING_MS = "overhead_scheduling_ms"
     # Total routing overhead per request
     TOTAL_MS = "overhead_total_ms"
+    # Time spent querying the shared KV cache (Mooncake)
+    SHARED_CACHE_QUERY_MS = "overhead_shared_cache_query_ms"
+    # Total shared cache failures (query and subscriber failures)
+    SHARED_CACHE_ERRORS_TOTAL = "shared_cache_errors_total"
 
 
 class task_tracker:
@@ -340,6 +557,7 @@ class tokio_perf:
     WORKER_LOCAL_QUEUE_DEPTH = "worker_local_queue_depth"
     WORKER_STEAL_COUNT_TOTAL = "worker_steal_count_total"
     WORKER_OVERFLOW_COUNT_TOTAL = "worker_overflow_count_total"
+    QUEUE_OVERLOAD_WARNINGS_TOTAL = "queue_overload_warnings_total"
     BLOCKING_THREADS = "blocking_threads"
     BLOCKING_IDLE_THREADS = "blocking_idle_threads"
     BLOCKING_QUEUE_DEPTH = "blocking_queue_depth"
@@ -349,10 +567,8 @@ class tokio_perf:
 class transport:
     """Transport-specific metrics (TCP / NATS)"""
 
-    # NOTE: Nested classes added manually because the codegen does not yet
-    # handle Rust submodules (see TODO in prometheus_parser.rs).
-    # Re-running gen-python-prometheus-names will overwrite this file and
-    # lose these classes until the codegen is updated.
+    class nats:
+        ERRORS_TOTAL = "nats_errors_total"
 
     class tcp:
         POOL_ACTIVE = "tcp_pool_active"
@@ -361,9 +577,9 @@ class transport:
         BYTES_RECEIVED_TOTAL = "tcp_bytes_received_total"
         ERRORS_TOTAL = "tcp_errors_total"
         SERVER_QUEUE_DEPTH = "tcp_server_queue_depth"
-
-    class nats:
-        ERRORS_TOTAL = "nats_errors_total"
+        # Response-server accept failures that triggered a descriptor- or memory-exhaustion
+        # backoff sleep; counts per failed accept, not per backoff episode
+        ACCEPT_BACKOFF_TOTAL = "tcp_accept_backoff_total"
 
 
 class trtllm_additional:
@@ -383,6 +599,12 @@ class trtllm_additional:
     KV_TRANSFER_BYTES = "trtllm_kv_transfer_bytes"
     # KV cache transfer speed per request in GB/s
     KV_TRANSFER_SPEED_GB_S = "trtllm_kv_transfer_speed_gb_s"
+    # Configured maximum number of TRT-LLM KV events buffered before older events are dropped
+    KV_EVENT_BUFFER_CAPACITY = "trtllm_kv_event_buffer_capacity"
+    # Number of TRT-LLM KV events returned to Dynamo in one polling drain
+    KV_EVENT_DRAIN_BATCH_SIZE = "trtllm_kv_event_drain_batch_size"
+    # Total number of missing TRT-LLM KV event IDs detected by Dynamo
+    KV_EVENT_ID_GAP_EVENTS_TOTAL = "trtllm_kv_event_id_gap_events_total"
 
 
 class work_handler:
@@ -401,9 +623,42 @@ class work_handler:
     REQUEST_DURATION_SECONDS = "request_duration_seconds"
     # Total number of errors in work handler processing
     ERRORS_TOTAL = "errors_total"
+    # Total number of requests cancelled by work handler (client stop/kill or disconnect)
+    CANCELLATION_TOTAL = "cancellation_total"
     # Network transit: frontend send to backend receive (wall-clock, cross-process)
     NETWORK_TRANSIT_SECONDS = "network_transit_seconds"
     # Backend processing: handle_payload entry to first response sent
     TIME_TO_FIRST_RESPONSE_SECONDS = "time_to_first_response_seconds"
+    # Current items in the bounded work queue awaiting dispatcher pickup (gauge)
+    QUEUE_DEPTH = "queue_depth"
+    # Configured capacity of the bounded work queue (gauge, static)
+    QUEUE_CAPACITY = "queue_capacity"
+    # Requests rejected before TCP worker dispatch because the bounded work queue
+    # was full or the dispatcher channel was closed.
+    ENQUEUE_REJECTED_TOTAL = "enqueue_rejected_total"
+    # Time spent waiting to acquire a worker-pool permit (histogram)
+    PERMIT_WAIT_SECONDS = "permit_wait_seconds"
+    # Current number of active worker-pool tasks holding a permit (gauge)
+    POOL_ACTIVE_TASKS = "pool_active_tasks"
+    # Configured worker-pool size / total permits (gauge, static)
+    POOL_CAPACITY = "pool_capacity"
     # Label name for error type classification
     ERROR_TYPE_LABEL = "error_type"
+
+    class error_types:
+        """Error type values for work handler metrics"""
+
+        # Deserialization error
+        DESERIALIZATION = "deserialization"
+        # Invalid message format error
+        INVALID_MESSAGE = "invalid_message"
+        # Response stream creation error
+        RESPONSE_STREAM = "response_stream"
+        # Generation error
+        GENERATE = "generate"
+        # Response serialization error
+        SERIALIZATION = "serialization"
+        # Response publishing error
+        PUBLISH_RESPONSE = "publish_response"
+        # Final message publishing error
+        PUBLISH_FINAL = "publish_final"

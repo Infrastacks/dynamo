@@ -11,21 +11,25 @@ will fail early, before hitting runtime deserialization errors.
 
 This test is the early warning for vLLM KV-event wire-format changes.
 
-In the normal case, if this fails, update `lib/kv-router/src/zmq_wire.rs` to
-match the new upstream vLLM event shape, then update this test.
+In the normal case, if this fails, first check whether
+`lib/kv-events/src/zmq_wire/deserialize.rs` already accepts the new upstream vLLM event
+shape. If not, update that compatibility layer before updating this test.
 
 That file is Dynamo's compatibility layer for vLLM KV events:
-- it decodes vLLM's msgpack `array_like=True` wire format
-- it handles field order changes in `BlockStored` / `BlockRemoved` / `EventBatch`
+- it decodes vLLM's msgpack tagged-map wire format and legacy
+  `array_like=True` payloads
+- it handles field changes in `BlockStored` / `BlockRemoved` / `EventBatch`
 - it translates upstream `extra_keys` into Dynamo's internal `block_mm_infos`
-
-Only touch consolidator files if we explicitly need the consolidator publisher
-to preserve and republish a new upstream field.
 """
 
 import importlib
+import json
+from types import SimpleNamespace
 
 import pytest
+
+from dynamo.vllm.args import update_engine_config_with_dynamo
+from dynamo.vllm.constants import DisaggregationMode
 
 # Import vllm first to ensure it's properly loaded before accessing submodules.
 # This works around potential issues with pytest's import machinery.
@@ -59,8 +63,15 @@ class TestVllmKvEventsApi:
         4. block_size
         5. lora_id
         6. medium
-        7. lora_name (added in vLLM 0.14.0)
-        8. extra_keys (added in vLLM 0.17.0)
+        7. lora_name
+        8. extra_keys
+        9. group_idx (hybrid KV cache groups)
+        10. kv_cache_spec_kind (semantic cache type)
+        11. kv_cache_spec_sliding_window (semantic cache window)
+        12. locality (per-tier storage locality)
+        13. ownership (secondary offloading tier)
+        14. session_id (request session)
+        15. lookahead_token_ids (EAGLE/MTP lookahead hashes)
 
         If vLLM adds/removes/reorders fields, this test will fail.
         """
@@ -73,6 +84,13 @@ class TestVllmKvEventsApi:
             "medium",
             "lora_name",
             "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
         )
 
         actual_fields = BlockStored.__struct_fields__
@@ -81,8 +99,8 @@ class TestVllmKvEventsApi:
             f"Expected: {expected_fields}\n"
             f"Actual:   {actual_fields}\n"
             f"Required follow-up:\n"
-            f"  - Update lib/kv-router/src/zmq_wire.rs to match the new BlockStored wire format.\n"
-            f"  - Update this test's expected_fields and msgpack position checks.\n"
+            f"  - Update lib/kv-events/src/zmq_wire/deserialize.rs to match the new BlockStored wire format.\n"
+            f"  - Update this test's expected_fields and msgpack shape checks.\n"
             f"  - If needed, add or update a regression test in lib/llm/src/kv_router/publisher.rs."
         )
 
@@ -91,6 +109,9 @@ class TestVllmKvEventsApi:
         expected_fields = (
             "block_hashes",
             "medium",
+            "group_idx",
+            "locality",
+            "ownership",
         )
 
         actual_fields = BlockRemoved.__struct_fields__
@@ -99,7 +120,7 @@ class TestVllmKvEventsApi:
             f"Expected: {expected_fields}\n"
             f"Actual:   {actual_fields}\n"
             f"Required follow-up:\n"
-            f"  - Update lib/kv-router/src/zmq_wire.rs RawKvEvent::BlockRemoved seq deserializer.\n"
+            f"  - Update lib/kv-events/src/zmq_wire/deserialize.rs RawKvEvent::BlockRemoved seq deserializer.\n"
             f"  - Update this test's expected_fields."
         )
 
@@ -117,29 +138,24 @@ class TestVllmKvEventsApi:
             f"Expected: {expected_fields}\n"
             f"Actual:   {actual_fields}\n"
             f"Required follow-up:\n"
-            f"  - Update lib/kv-router/src/zmq_wire.rs KvEventBatch Deserialize impl.\n"
+            f"  - Update lib/kv-events/src/zmq_wire/deserialize.rs KvEventBatch Deserialize impl.\n"
             f"  - Update subscriber.rs VllmEventBatch tuple if batch field order changes.\n"
             f"  - Update this test's expected_fields."
         )
 
-    def test_kv_cache_event_uses_array_like(self):
-        """Verify KVCacheEvent uses array_like=True serialization.
-
-        Our Rust deserializers expect msgpack arrays, not objects.
-        If this changes, deserialization will break.
-        """
-        # msgspec structs with array_like=True have this attribute
+    def test_kv_cache_event_uses_tagged_map(self):
+        """Verify KVCacheEvent uses tagged-map serialization."""
         struct_config = getattr(KVCacheEvent, "__struct_config__", None)
         assert struct_config is not None, "KVCacheEvent is not a msgspec Struct"
-        assert struct_config.array_like is True, (
-            "KVCacheEvent no longer uses array_like=True! "
-            "This will break Rust deserialization."
+        assert struct_config.array_like is False, (
+            "KVCacheEvent changed away from tagged-map serialization. "
+            "Check lib/kv-events/src/zmq_wire/deserialize.rs compatibility."
         )
 
     def test_kv_cache_event_uses_tag(self):
         """Verify KVCacheEvent uses tag=True for variant identification.
 
-        The tag (e.g., 'BlockStored') is the first element in the msgpack array.
+        The tag is encoded in the msgpack map's 'type' field.
         """
         struct_config = getattr(KVCacheEvent, "__struct_config__", None)
         assert struct_config is not None, "KVCacheEvent is not a msgspec Struct"
@@ -151,7 +167,7 @@ class TestVllmKvEventsApi:
         )
 
     def test_block_stored_serialization_format(self):
-        """Verify BlockStored serializes to expected msgpack array format.
+        """Verify BlockStored serializes to expected msgpack map format.
 
         This is the ultimate test - if the serialized format changes,
         Rust deserialization will fail.
@@ -167,30 +183,139 @@ class TestVllmKvEventsApi:
             medium="GPU",
             lora_name=None,
             extra_keys=None,
+            group_idx=0,
+            kv_cache_spec_kind="full_attention",
+            kv_cache_spec_sliding_window=128,
+            locality="LOCAL",
+            session_id="session-1",
         )
 
         encoded = msgspec.msgpack.encode(event)
         decoded = msgspec.msgpack.decode(encoded)
 
-        # Should be an array with tag as first element
-        assert isinstance(decoded, list), f"Expected list, got {type(decoded)}"
-        assert (
-            decoded[0] == "BlockStored"
-        ), f"Expected tag 'BlockStored', got {decoded[0]}"
+        assert isinstance(decoded, dict), f"Expected dict, got {type(decoded)}"
+        assert decoded["type"] == "BlockStored"
+        assert decoded["block_hashes"] == [123, 456]
+        assert decoded["parent_block_hash"] == 789
+        assert decoded["token_ids"] == [1, 2, 3, 4]
+        assert decoded["block_size"] == 16
+        assert decoded["lora_id"] is None
+        assert decoded["medium"] == "GPU"
+        assert decoded["lora_name"] is None
+        assert decoded.get("extra_keys") is None
+        assert decoded["group_idx"] == 0
+        assert decoded["kv_cache_spec_kind"] == "full_attention"
+        assert decoded["kv_cache_spec_sliding_window"] == 128
+        assert decoded["locality"] == "LOCAL"
+        assert decoded["session_id"] == "session-1"
 
-        # Verify field count (tag + 8 fields = 9 elements)
-        assert len(decoded) == 9, (
-            f"Expected 9 elements (tag + 8 fields), got {len(decoded)}.\n"
-            f"Decoded: {decoded}\n"
-            f"If field count changed, update Rust deserializers."
+    def test_block_stored_tuple_extra_keys_serialization_format(self):
+        """Verify multimodal tuple extra_keys keep their nested wire shape."""
+        import msgspec
+
+        mm_hash = "0123456789abcdef00112233445566778899aabbccddeefffedcba9876543210"
+        event = BlockStored(
+            block_hashes=[123],
+            parent_block_hash=None,
+            token_ids=[1, 2, 3, 4],
+            block_size=16,
+            lora_id=None,
+            medium="GPU",
+            lora_name=None,
+            extra_keys=[((mm_hash, 7),)],
+            group_idx=0,
+            kv_cache_spec_kind="full_attention",
+            kv_cache_spec_sliding_window=128,
         )
 
-        # Verify field positions
-        assert decoded[1] == [123, 456], f"block_hashes at wrong position: {decoded[1]}"
-        assert decoded[2] == 789, f"parent_block_hash at wrong position: {decoded[2]}"
-        assert decoded[3] == [1, 2, 3, 4], f"token_ids at wrong position: {decoded[3]}"
-        assert decoded[4] == 16, f"block_size at wrong position: {decoded[4]}"
-        assert decoded[5] is None, f"lora_id at wrong position: {decoded[5]}"
-        assert decoded[6] == "GPU", f"medium at wrong position: {decoded[6]}"
-        assert decoded[7] is None, f"lora_name at wrong position: {decoded[7]}"
-        assert decoded[8] is None, f"extra_keys at wrong position: {decoded[8]}"
+        decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+
+        assert decoded["type"] == "BlockStored"
+        assert decoded["extra_keys"] == [[[mm_hash, 7]]], (
+            "vLLM multimodal extra_keys no longer serialize as nested tuple/list "
+            f"payloads. Decoded: {decoded['extra_keys']!r}"
+        )
+        assert decoded["group_idx"] == 0
+        assert decoded["kv_cache_spec_kind"] == "full_attention"
+        assert decoded["kv_cache_spec_sliding_window"] == 128
+
+    def test_block_removed_serialization_format(self):
+        """Verify BlockRemoved serializes to expected msgpack map format."""
+        import msgspec
+
+        event = BlockRemoved(
+            block_hashes=[123, 456],
+            medium="GPU",
+            group_idx=0,
+            locality="REMOTE",
+        )
+
+        decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+
+        assert decoded["type"] == "BlockRemoved"
+        assert decoded["block_hashes"] == [123, 456]
+        assert decoded["medium"] == "GPU"
+        assert decoded["group_idx"] == 0
+        assert decoded["locality"] == "REMOTE"
+
+
+_SPECULATORS_CHECKPOINT_CONFIG = {
+    "speculators_model_type": "eagle3",
+    "speculators_config": {
+        "proposal_methods": [{"speculative_tokens": 1}],
+        "verifier": {"name_or_path": "Qwen/Qwen3-0.6B"},
+    },
+    "transformer_layer_config": {},
+}
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_config", "speculative_config"),
+    [
+        (None, {"method": "eagle3", "num_speculative_tokens": 1}),
+        (_SPECULATORS_CHECKPOINT_CONFIG, None),
+    ],
+    ids=["speculative-config", "speculators-checkpoint"],
+)
+def test_kv_event_publisher_keeps_legacy_block_hashes(
+    tmp_path, checkpoint_config, speculative_config
+):
+    """Dynamo's KV indexers hash each block's own tokens, so a worker publishing
+    KV events must not default to vLLM's EAGLE/MTP lookahead block hashes,
+    including those vLLM derives from a speculators checkpoint."""
+    if checkpoint_config is not None:
+        (tmp_path / "config.json").write_text(json.dumps(checkpoint_config))
+
+    dynamo_config = SimpleNamespace(
+        disaggregation_mode=DisaggregationMode.AGGREGATED,
+        use_kv_events=False,
+        embedding_worker=False,
+        classify_worker=False,
+        headless=False,
+        enable_multimodal=False,
+        fpm_trace=False,
+        benchmark_mode=None,
+    )
+    # AsyncEngineArgs would resolve the model from Hugging Face on construction.
+    engine_args = SimpleNamespace(
+        model=str(tmp_path),
+        tokenizer=None,
+        trust_remote_code=False,
+        revision=None,
+        hf_token=None,
+        runner="auto",
+        enable_prefix_caching=True,
+        block_size=16,
+        kv_transfer_config=None,
+        spec_method=None,
+        speculative_config=speculative_config,
+        kv_events_config=_kv_events.KVEventsConfig(enable_kv_cache_events=True),
+    )
+
+    update_engine_config_with_dynamo(dynamo_config, engine_args)
+
+    assert dynamo_config.use_kv_events
+    assert engine_args.speculative_config == {
+        "disable_lookahead_block_hashes": True,
+        **(speculative_config or {}),
+    }

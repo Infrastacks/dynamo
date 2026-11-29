@@ -24,8 +24,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Dict, List, Optional, Set
-from unittest.mock import MagicMock
+from typing import List, Optional, Set
 
 import pytest
 
@@ -46,30 +45,6 @@ logging.disable(logging.WARNING)
 # Configuration
 # --------------------------------------------------------------------------- #
 
-REQUIRED_CATEGORIES: Dict[str, Set[str]] = {
-    "Lifecycle": {"pre_merge", "post_merge", "nightly", "weekly", "release"},
-    "Test Type": {
-        "unit",
-        "integration",
-        "e2e",
-        "benchmark",
-        "stress",
-        "multimodal",
-        "performance",
-    },
-    "Hardware": {
-        "gpu_0",
-        "gpu_1",
-        "gpu_2",
-        "gpu_4",
-        "gpu_8",
-        "h100",
-        "k8s",
-        "xpu_1",
-        "xpu_2",
-    },
-}
-
 STUB_MODULES = [
     "pytest_httpserver",
     "pytest_httpserver.HTTPServer",
@@ -83,18 +58,48 @@ STUB_MODULES = [
     "kubernetes.client",
     "kubernetes.config",
     "kubernetes.config.config_exception",
+    "urllib3",
+    "urllib3.exceptions",
     "kr8s",
     "kr8s.objects",
     "tritonclient",
     "tritonclient.grpc",
+    # gRPC core + generated protobuf modules — required by planner
+    # plugin framework test files (test_gateway / test_transport_contract
+    # / test_external_plugin_e2e and friends).  CI's pre-commit env
+    # doesn't install grpcio / protobuf, so collection-time
+    # ``import grpc`` would fail without these stubs.
+    "grpc",
+    "grpc.aio",
+    "google",
+    "google.protobuf",
+    "google.protobuf.message",
+    # msgspec — used by FPM encoding in engine_adapter and by perf metric
+    # ingestion in monitoring/perf_metrics; not in the pre-commit env.
+    "msgspec",
+    "msgspec.msgpack",
+    "msgspec.json",
     "aiohttp",
     "aiofiles",
     "httpx",
+    "uvloop",
+    "yarl",
+    "pytest_asyncio",
     "tabulate",
+    "tqdm",
     "prometheus_api_client",
     "huggingface_hub",
+    "huggingface_hub.constants",
     "huggingface_hub.model_info",
+    "jinja2",
+    "jinja2.exceptions",
     "transformers",
+    "transformers.models",
+    "transformers.models.qwen2_vl",
+    "transformers.models.qwen2_vl.image_processing_qwen2_vl",
+    # Responses replay tests import these; marker collection never tokenizes.
+    "tokenizers",
+    "tokenizers.models",
     "pandas",
     "matplotlib",
     "matplotlib.pyplot",
@@ -104,31 +109,299 @@ STUB_MODULES = [
     "filterpy.kalman",
     "scipy",
     "scipy.interpolate",
+    "scipy.spatial",
     "nats",
     "dynamo._core",
     "psutil",
     "requests",
     "numpy",
-    "gradio",
-    "aiconfigurator",
-    "aiconfigurator.webapp",
-    "aiconfigurator.webapp.components",
-    "aiconfigurator.webapp.components.profiling",
+    "aisim",
+    "aisim.capacity",
+    "aisim.config",
+    "aisim.config.cli",
+    "aisim.config.common",
+    "aisim.config.engine",
+    "aisim.config_adapter",
+    "aisim.generator.api",
+    "aisim.generator.enumerate",
+    "aisim.generator.module_bridge",
+    "aisim.generator.request",
+    "aisim.generator.request.schema",
+    "aisim.output_adapter",
+    "aisim.runner",
+    "aisim.sdk.picking",
+    "aisim.sweeper",
+    "aisim.sweeper.config",
+    "aisim.sweeper.deploy",
+    "aisim.sweeper.kv_estimate",
+    "aisim.sweeper.provider",
+    "aisim.sweeper.replay",
+    "aisim.sweeper.result",
+    "aisim.sweeper.sample",
+    "aisim.sweeper.sampler",
+    "aisim.sweeper.score",
+    "aisim.sweeper.search",
+    "aisim.sweeper.search_space",
+    "aisim_core",
+    "aisim_core.datasets",
+    "pyarrow",
+    "pyarrow.parquet",
     "boto3",
+    "boto3.exceptions",
+    "boto3.s3",
+    "boto3.s3.transfer",
     "botocore",
     "botocore.client",
     "botocore.exceptions",
     "pynvml",
     "gpu_memory_service",
+    "gpu_memory_service.client",
+    "gpu_memory_service.client.memory_manager",
+    "gpu_memory_service.client.rpc",
+    "gpu_memory_service.client.session",
+    "gpu_memory_service.client.torch",
+    "gpu_memory_service.client.torch.allocator",
+    "gpu_memory_service.client.torch.module",
+    "gpu_memory_service.client.torch.tensor",
     "gpu_memory_service.common",
+    "gpu_memory_service.common.locks",
+    "gpu_memory_service.common.vmm",
+    "gpu_memory_service.common.vmm.device",
+    "gpu_memory_service.common.vmm.cuda_utils",
+    "gpu_memory_service.common.protocol",
+    "gpu_memory_service.common.protocol.messages",
+    "gpu_memory_service.common.protocol.wire",
+    "gpu_memory_service.common.types",
     "gpu_memory_service.common.utils",
     "gpu_memory_service.failover_lock",
     "gpu_memory_service.failover_lock.flock",
+    "gpu_memory_service.integrations",
+    "gpu_memory_service.integrations.common",
+    "gpu_memory_service.integrations.common.utils",
+    "gpu_memory_service.integrations.sglang",
+    "gpu_memory_service.integrations.sglang.patches",
+    "gpu_memory_service.integrations.sglang.memory_saver",
+    "gpu_memory_service.integrations.vllm",
+    "gpu_memory_service.integrations.vllm.worker",
+    "gpu_memory_service.server",
+    "gpu_memory_service.server.allocations",
+    "gpu_memory_service.server.fsm",
+    "gpu_memory_service.server.gms",
+    "gpu_memory_service.server.rpc",
+    "gpu_memory_service.server.session",
     "prometheus_client",
     "prometheus_client.parser",
-    "sklearn",
-    "sklearn.linear_model",
+    "torch",
+    "PIL",
+    "PIL.Image",
+    "fsspec",
+    "fsspec.implementations",
+    "fsspec.implementations.dirfs",
+    "sglang",
+    "sglang.multimodal_gen",
+    "sglang.multimodal_gen.configs",
+    "sglang.multimodal_gen.configs.pipeline_configs",
+    "sglang.multimodal_gen.configs.pipeline_configs.base",
+    "sglang.multimodal_gen.runtime",
+    "sglang.multimodal_gen.runtime.loader",
+    "sglang.multimodal_gen.runtime.loader.utils",
+    "sglang.multimodal_gen.runtime.server_args",
+    "sglang.multimodal_gen.runtime.server_args.auto_tune",
+    "sglang.multimodal_gen.runtime.utils",
+    "sglang.multimodal_gen.runtime.utils.precision",
+    "sglang.srt",
+    "sglang.srt.constrained",
+    "sglang.srt.constrained.reasoner_grammar_backend",
+    "sglang.srt.constrained.xgrammar_backend",
+    "sglang.srt.entrypoints",
+    "sglang.srt.entrypoints.http_server",
+    "sglang.srt.entrypoints.openai",
+    "sglang.srt.entrypoints.openai.protocol",
+    "sglang.srt.entrypoints.openai.serving_chat",
+    "sglang.srt.environ",
+    "sglang.srt.function_call",
+    "sglang.srt.function_call.core_types",
+    "sglang.srt.function_call.function_call_parser",
+    "sglang.srt.function_call.json_array_parser",
+    "sglang.srt.function_call.utils",
+    "sglang.srt.hf_transformers",
+    "sglang.srt.managers",
+    "sglang.srt.managers.io_struct",
+    "sglang.srt.observability",
+    "sglang.srt.observability.trace",
+    "sglang.srt.parser",
+    "sglang.srt.parser.conversation",
+    "sglang.srt.parser.jinja_template_utils",
+    "sglang.srt.parser.reasoning_parser",
+    "sglang.srt.runtime_context",
+    "sglang.srt.sampling",
+    "sglang.srt.sampling.custom_logit_processor",
+    "sglang.srt.speculative",
+    "sglang.srt.speculative.spec_info",
+    "sglang.srt.utils",
+    "sglang.srt.utils.hf_transformers",
+    "sglang.srt.utils.network",
+    "sglang.srt.utils.server_args_config_parser",
+    "sglang.srt.utils.video_decoder",
+    "sglang.srt.disaggregation",
+    "sglang.srt.disaggregation.kv_events",
+    "sglang.srt.disaggregation.utils",
+    "sglang.srt.server_args",
+    "sglang.srt.server_args_config_parser",
+    "xgrammar",
+    "vllm",
+    "vllm.exceptions",
+    "vllm.config",
+    "vllm.distributed",
+    "vllm.distributed.ec_transfer",
+    "vllm.distributed.ec_transfer.ec_connector",
+    "vllm.distributed.ec_transfer.ec_connector.base",
+    "vllm.distributed.kv_events",
+    "vllm.engine",
+    "vllm.engine.arg_utils",
+    "vllm.entrypoints",
+    "vllm.entrypoints.openai",
+    "vllm.entrypoints.openai.chat_completion",
+    "vllm.entrypoints.openai.chat_completion.protocol",
+    "vllm.entrypoints.generate",
+    "vllm.entrypoints.generate.base",
+    "vllm.entrypoints.generate.base.protocol",
+    "vllm.entrypoints.pooling",
+    "vllm.entrypoints.pooling.embed",
+    "vllm.entrypoints.pooling.embed.protocol",
+    "vllm.entrypoints.serve",
+    "vllm.entrypoints.serve.utils",
+    "vllm.entrypoints.serve.utils.api_utils",
+    "vllm.envs",
+    "vllm.exceptions",
+    "vllm.inputs",
+    "vllm.logprobs",
+    "vllm.lora",
+    "vllm.lora.request",
+    "vllm.multimodal",
+    "vllm.multimodal.cache",
+    "vllm.multimodal.image",
+    "vllm.multimodal.inputs",
+    "vllm.multimodal.media",
+    "vllm.multimodal.media.image",
+    "vllm.multimodal.parse",
+    "vllm.multimodal.processing",
+    "vllm.multimodal.processing.inputs",
+    "vllm.multimodal.processing.processor",
+    "vllm.outputs",
+    "vllm.renderers.base",
+    "vllm.reasoning",
+    "vllm.reasoning.glm47_moe_reasoning_parser",
+    "vllm.reasoning.mistral_reasoning_parser",
+    "vllm.reasoning.qwen3_engine_reasoning_parser",
+    "vllm.renderers",
+    "vllm.renderers.chat_utils",
+    "vllm.renderers.chat_utils.chat_template",
+    "vllm.renderers.chat_utils.tool_call",
+    "vllm.renderers.embed_utils",
+    "vllm.renderers.hf",
+    "vllm.sampling_params",
+    "vllm.tokenizers",
+    "vllm.tokenizers.mistral",
+    "vllm.tool_parsers",
+    "vllm.tool_parsers.hermes_tool_parser",
+    "vllm.tool_parsers.mistral_tool_parser",
+    "vllm.tool_parsers.qwen3_engine_tool_parser",
+    "vllm.tool_parsers.structural_tag_registry",
+    "vllm.tool_parsers.utils",
+    "vllm.usage",
+    "vllm.usage.usage_lib",
+    "vllm.utils",
+    "vllm.utils.argparse_utils",
+    "vllm.utils.async_utils",
+    "vllm.utils.hashing",
+    "vllm.utils.system_utils",
+    "vllm.v1",
+    "vllm.v1.core",
+    "vllm.v1.core.kv_cache_utils",
+    "vllm.v1.core.single_type_kv_cache_manager",
+    "vllm.v1.core.sched",
+    "vllm.v1.core.sched.async_scheduler",
+    "vllm.v1.core.sched.output",
+    "vllm.v1.engine",
+    "vllm.v1.engine.async_llm",
+    "vllm.v1.engine.core",
+    "vllm.v1.engine.exceptions",
+    "vllm.v1.engine.input_processor",
+    "vllm.v1.engine.output_processor",
+    "vllm.v1.engine.utils",
+    "vllm.v1.executor",
+    "vllm.v1.metrics",
+    "vllm.v1.metrics.loggers",
+    "vllm.v1.metrics.stats",
+    "vllm.v1.kv_cache_interface",
+    "vllm.v1.kv_hints",
+    "vllm.v1.outputs",
+    "vllm.v1.worker",
+    "vllm.v1.worker.gpu_worker",
+    "vllm.v1.request",
+    "vllm.v1.sample",
+    "vllm.v1.sample.logits_processor",
+    "vllm.v1.structured_output",
+    "vllm.v1.structured_output.backend_xgrammar",
+    "msgspec",
+    "msgspec.structs",
+    "mistral_common",
+    "mistral_common.tokens",
+    "mistral_common.tokens.tokenizers",
+    "mistral_common.tokens.tokenizers.base",
+    "safetensors",
+    "safetensors.torch",
+    "nixl",
+    "nixl._api",
+    "nixl._bindings",
+    "aiohttp.web",
+    "aiohttp.test_utils",
+    # aiohttp submodules used by the connect-time resolver in
+    # dynamo.common.http; the bare "aiohttp" stub above has no submodules,
+    # so importing these fails collection for every test that reaches it.
+    "aiohttp.abc",
+    "aiohttp.helpers",
+    "aiohttp.resolver",
+    "aisim.generator",
+    "aisim.generator.naive",
+    "aisim.sdk",
+    "aisim.sdk.task_v2",
+    "aisim.legacy_cli",
+    "aisim.legacy_cli.main",
+    "aisim_core.sdk",
+    "aisim_core.sdk.common",
+    "aisim_core.sdk.engine",
+    "aisim_core.sdk.memory",
+    "aisim_core.sdk.models",
+    "aisim_core.sdk.perf_database",
+    "aisim_core.sdk.utils",
+    "aisim_core.sdk.rust_engine_step",
+    "plotly",
+    "plotly.graph_objects",
+    "plotly.subplots",
+    "pybase64",
+    "zmq",
+    "zmq.asyncio",
+    "blake3",
 ]
+
+# These APIs define the AISimulate application/core contract. The marker-report
+# environment may contain an older, otherwise importable release, so force
+# stubs for these versioned modules during marker-only collection.
+FORCE_STUB_MODULES = {
+    "aisim_core.datasets",
+    "aisim.sdk.task_v2",
+    "aisim.legacy_cli.main",
+    "aisim_core.sdk.models",
+    "aisim_core.sdk.utils",
+    "aisim_core.sdk",
+    "aisim_core.sdk.common",
+    "aisim_core.sdk.engine",
+    "aisim_core.sdk.memory",
+    "aisim_core.sdk.perf_database",
+    "aisim_core.sdk.rust_engine_step",
+}
 
 # Project paths for local imports
 PROJECT_PATHS = [
@@ -137,6 +410,11 @@ PROJECT_PATHS = [
     os.path.join(os.getcwd(), "lib", "bindings", "python", "src"),
 ]
 sys.path[:0] = PROJECT_PATHS  # prepend to sys.path
+
+# Must follow the sys.path bootstrap above: this file runs as
+# `python3 tests/report_pytest_markers.py`, so sys.path[0] is tests/, not the
+# repo root, and the `tests` package is not importable any earlier.
+from tests.marker_categories import REQUIRED_CATEGORIES  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -161,25 +439,109 @@ def missing_categories(markers: Set[str]) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 
+class _StubMeta(type):
+    def __getattr__(cls, attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        sub = _make_stub_class(f"{cls.__name__}.{attr}")
+        setattr(cls, attr, sub)
+        return sub
+
+
+def _make_stub_class(name: str) -> type:
+    """Permissive class usable as a base, a pydantic field type, or a callable.
+
+    - __init__ accepts arbitrary args so `Cls(*a, **kw)` works.
+    - Metaclass __getattr__ auto-creates stub-class attributes so
+      `Cls.SOME_CONSTANT` and `Cls.NestedType` both work.
+    - __init_subclass__ tolerates arbitrary keyword args from typing tricks.
+    - __get_pydantic_core_schema__ returns any_schema for pydantic field use.
+    """
+
+    def _init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        pass
+
+    def _init_subclass(cls, **kwargs):  # type: ignore[no-untyped-def]
+        pass
+
+    def _class_getitem(cls, item):  # type: ignore[no-untyped-def]
+        return cls
+
+    def _getattr(self, attr):  # type: ignore[no-untyped-def]
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return _make_stub_class(attr)()
+
+    def _call(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return _make_stub_class("call_result")()
+
+    def _get_schema(cls, source, handler):  # type: ignore[no-untyped-def]
+        try:
+            from pydantic_core import core_schema
+
+            return core_schema.any_schema()
+        except ImportError:
+            return None
+
+    return _StubMeta(
+        name,
+        (),
+        {
+            "__init__": _init,
+            "__init_subclass__": classmethod(_init_subclass),
+            "__class_getitem__": classmethod(_class_getitem),
+            "__getattr__": _getattr,
+            "__call__": _call,
+            "__get_pydantic_core_schema__": classmethod(_get_schema),
+        },
+    )
+
+
+class _StubModule(ModuleType):
+    """Module whose unknown attributes resolve to real, pydantic-friendly classes.
+
+    Real classes (vs MagicMock) so that:
+      - class Foo(stub.X): works (X is a type)
+      - field: stub.X in pydantic works (X has __get_pydantic_core_schema__)
+      - stub.X.attr = classmethod(...) descriptor-binds correctly
+    Submodule attribute access prefers an entry already in sys.modules so
+    `pkg.sub` returns the submodule instance (not a class) when both are
+    present.
+    """
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        sub_name = f"{self.__name__}.{name}"
+        if sub_name in sys.modules:
+            sub = sys.modules[sub_name]
+            setattr(self, name, sub)
+            return sub
+        cls = _make_stub_class(name)
+        setattr(self, name, cls)
+        return cls
+
+
 class DependencyStubber:
     """Stub unavailable modules to allow test collection without real dependencies."""
 
     def __init__(self):
         self.stubbed: Set[str] = set()
 
-    def _create_module_stub(self, name: str) -> MagicMock:
+    def _create_module_stub(self, name: str) -> ModuleType:
         """Create a stub module with proper Python module attributes."""
-        stub = MagicMock()
-        stub.__path__ = []
-        stub.__name__ = name
+        stub = _StubModule(name)
+        stub.__path__ = []  # type: ignore[attr-defined]
         stub.__loader__ = None
-        stub.__spec__ = None
+        # Real ModuleSpec so importlib.util.find_spec() doesn't raise
+        # ValueError when callers introspect the stub.
+        stub.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
         stub.__package__ = name.rsplit(".", 1)[0] if "." in name else name
         return stub
 
-    def ensure_available(self, module_name: str) -> ModuleType:
+    def ensure_available(self, module_name: str, *, force: bool = False) -> ModuleType:
         """Ensure a module is available, stubbing it if not installed."""
-        if module_name in sys.modules:
+        if module_name in sys.modules and not force:
             return sys.modules[module_name]
 
         parts = module_name.split(".")
@@ -187,7 +549,7 @@ class DependencyStubber:
             ".".join(parts[:i]) in self.stubbed for i in range(1, len(parts))
         )
 
-        if not parent_stubbed:
+        if not force and not parent_stubbed:
             try:
                 return importlib.import_module(module_name)
             except (ImportError, AttributeError):
@@ -197,8 +559,9 @@ class DependencyStubber:
         for i in range(1, len(parts)):
             sub = ".".join(parts[:i])
             if sub not in sys.modules:
-                pkg = ModuleType(sub)
-                pkg.__path__ = []
+                pkg = _StubModule(sub)
+                pkg.__path__ = []  # type: ignore[attr-defined]
+                pkg.__spec__ = importlib.machinery.ModuleSpec(sub, loader=None)
                 sys.modules[sub] = pkg
                 self.stubbed.add(sub)
 
@@ -206,6 +569,11 @@ class DependencyStubber:
         stub = self._create_module_stub(module_name)
         sys.modules[module_name] = stub
         self.stubbed.add(module_name)
+        if "." in module_name:
+            parent_name, child_name = module_name.rsplit(".", 1)
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                setattr(parent, child_name, stub)
         return stub
 
 
@@ -245,7 +613,7 @@ class MarkerReportPlugin:
     def pytest_collection_modifyitems(self, session, config, items):
         for item in items:
             markers = {m.name for m in item.iter_markers()}
-            if "mypy" in markers:
+            if markers & {"mypy", "skip", "skipif"}:
                 self.skipped_mypy += 1
                 continue
 
@@ -366,7 +734,10 @@ def parse_args():
         help="Enable strict validation (undeclared markers, missing config, naming)",
     )
     parser.add_argument(
-        "--tests", default="tests", help="Path to test directory (default: tests)"
+        "--tests",
+        nargs="*",
+        default=["tests", "components/src"],
+        help="Paths to test directories (default: tests components/src)",
     )
     parser.add_argument(
         "--verbose",
@@ -376,12 +747,16 @@ def parse_args():
     return parser.parse_args()
 
 
-def run_collection(test_path: str, use_stubbing: bool) -> tuple[int, Report]:
+def run_collection(test_paths: list[str], use_stubbing: bool) -> tuple[int, Report]:
     """Run pytest collection and return exit code and report."""
     if use_stubbing:
+        # Force-remove native extensions that may be partially loaded but broken.
+        for mod in ("dynamo._core", "nixl._api"):
+            sys.modules.pop(mod, None)
+
         stubber = DependencyStubber()
         for module in STUB_MODULES:
-            stubber.ensure_available(module)
+            stubber.ensure_available(module, force=module in FORCE_STUB_MODULES)
 
         # Special case: pytest-benchmark needs a real Warning subclass
         try:
@@ -391,9 +766,31 @@ def run_collection(test_path: str, use_stubbing: bool) -> tuple[int, Report]:
         except (KeyError, AttributeError):
             pass
 
+        # Default pydantic models to arbitrary_types_allowed so stubbed
+        # classes used as field annotations don't blow up schema generation.
+        try:
+            import pydantic as _pydantic_root
+
+            _pydantic_root.BaseModel.model_config = _pydantic_root.ConfigDict(  # type: ignore[assignment]
+                arbitrary_types_allowed=True
+            )
+        except (ImportError, AttributeError):
+            pass
+
+        # Some dynamo code reads `vllm.__version__`. Stubs strip dunders;
+        # set the attribute explicitly so `from vllm import __version__` works.
+        if "vllm" in sys.modules and "vllm" in stubber.stubbed:
+            sys.modules["vllm"].__version__ = "0.0.0"  # type: ignore[attr-defined]
+
         LOG.info("Stubbed %d modules", len(stubber.stubbed))
 
     plugin = MarkerReportPlugin()
+    # The repository-root conftest.py defaults pre_merge/gpu_0 onto unmarked
+    # tests so CI still runs them. Opt out here: this report exists to show what
+    # tests actually declare, and with the defaults applied every test would
+    # look Lifecycle- and Hardware-complete, so no missing marker could ever be
+    # reported.
+    os.environ["DYNAMO_PYTEST_NO_DEFAULT_MARKERS"] = "1"
     exitcode = pytest.main(
         [
             "--collect-only",
@@ -405,7 +802,7 @@ def run_collection(test_path: str, use_stubbing: bool) -> tuple[int, Report]:
             "addopts=",
             "-o",
             "filterwarnings=",
-            test_path,
+            *test_paths,
         ],
         plugins=[plugin],
     )

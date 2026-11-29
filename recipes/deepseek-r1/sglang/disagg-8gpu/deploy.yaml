@@ -21,7 +21,7 @@ spec:
           mountPoint: /opt/model
       extraPodSpec:
         mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.0.0
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0
     decode:
       componentType: worker
       subComponentType: decode
@@ -36,7 +36,7 @@ spec:
         size: 80Gi
       extraPodSpec:
         mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.0.0
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0
           workingDir: /workspace
           command:
             - python3
@@ -63,7 +63,6 @@ spec:
             - "0.75"
             - --host
             - 0.0.0.0
-            - --prefill-round-robin-balance
             - --watchdog-timeout
             - "3600"
     prefill:
@@ -80,7 +79,7 @@ spec:
         size: 80Gi
       extraPodSpec:
         mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.0.0
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0
           workingDir: /workspace
           command:
             - python3

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 )
 
 const defaultBindAddress = "0.0.0.0"
@@ -38,7 +37,7 @@ func SetDefaultsOperatorConfiguration(obj *OperatorConfiguration) {
 		obj.Server.Metrics.BindAddress = defaultBindAddress
 	}
 	if obj.Server.Metrics.Secure == nil {
-		obj.Server.Metrics.Secure = ptr.To(true)
+		obj.Server.Metrics.Secure = new(true)
 	}
 	if obj.Server.HealthProbe.Port == 0 {
 		obj.Server.HealthProbe.Port = 8081
@@ -63,6 +62,9 @@ func SetDefaultsOperatorConfiguration(obj *OperatorConfiguration) {
 	}
 
 	// Orchestrator defaults
+	if obj.Orchestrators.KaiScheduler.SchedulerName == "" {
+		obj.Orchestrators.KaiScheduler.SchedulerName = DefaultKaiSchedulerName
+	}
 	if obj.Orchestrators.Grove.TerminationDelay.Duration == 0 {
 		obj.Orchestrators.Grove.TerminationDelay = metav1.Duration{Duration: 15 * time.Minute}
 	}
@@ -82,21 +84,20 @@ func SetDefaultsOperatorConfiguration(obj *OperatorConfiguration) {
 
 	// GPU discovery defaults
 	if obj.GPU.DiscoveryEnabled == nil {
-		obj.GPU.DiscoveryEnabled = ptr.To(true)
+		obj.GPU.DiscoveryEnabled = new(true)
 	}
 
-	// Checkpoint defaults
-	if obj.Checkpoint.ReadyForCheckpointFilePath == "" {
-		obj.Checkpoint.ReadyForCheckpointFilePath = "/tmp/ready-for-checkpoint"
+	// ServiceMesh defaults
+	if ServiceMeshProvider(obj.ServiceMesh.Provider) == ServiceMeshProviderIstio && obj.ServiceMesh.Istio == nil {
+		obj.ServiceMesh.Istio = &IstioMeshConfiguration{}
 	}
-	if obj.Checkpoint.Storage.Type == "" {
-		obj.Checkpoint.Storage.Type = CheckpointStorageTypePVC
-	}
-	if obj.Checkpoint.Storage.PVC.PVCName == "" {
-		obj.Checkpoint.Storage.PVC.PVCName = "snapshot-pvc"
-	}
-	if obj.Checkpoint.Storage.PVC.BasePath == "" {
-		obj.Checkpoint.Storage.PVC.BasePath = "/checkpoints"
+	if obj.ServiceMesh.Istio != nil {
+		if obj.ServiceMesh.Istio.TLSMode == "" {
+			obj.ServiceMesh.Istio.TLSMode = "SIMPLE"
+		}
+		if obj.ServiceMesh.Istio.InsecureSkipVerify == nil {
+			obj.ServiceMesh.Istio.InsecureSkipVerify = new(true)
+		}
 	}
 
 	// Logging defaults

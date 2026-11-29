@@ -5,8 +5,8 @@
 //!
 //! The busy thresholds control when workers are marked as "busy" based on their
 //! KV cache block utilization and prefill token utilization. When all workers
-//! for a model exceed their thresholds, new requests are rejected with a 503
-//! Service Unavailable response.
+//! for a model exceed their thresholds, new requests are rejected with a 529
+//! response.
 //!
 //! ## Endpoints
 //!
@@ -42,7 +42,7 @@
 //! ```
 
 use super::{RouteDoc, service_v2};
-use crate::discovery::LoadThresholdConfig;
+use crate::discovery::{LoadThresholdConfig, ModelManager};
 use axum::{
     Json, Router,
     extract::Request,
@@ -123,57 +123,46 @@ pub fn busy_threshold_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
-    let base_path = path.unwrap_or_else(|| "/busy_threshold".to_string());
+    router(
+        state.manager_clone(),
+        path.as_deref().unwrap_or("/busy_threshold"),
+    )
+}
 
+pub(super) fn router(manager: Arc<ModelManager>, base_path: &str) -> (Vec<RouteDoc>, Router) {
     let docs: Vec<RouteDoc> = vec![
-        RouteDoc::new(Method::POST, &base_path),
-        RouteDoc::new(Method::GET, &base_path),
+        RouteDoc::new(Method::POST, base_path),
+        RouteDoc::new(Method::GET, base_path),
     ];
 
     let router = Router::new()
-        .route(&base_path, post(busy_threshold_handler))
-        .route(&base_path, get(list_busy_thresholds_handler))
+        .route(base_path, post(busy_threshold_handler))
+        .route(base_path, get(list_busy_thresholds_handler))
         .layer(axum::middleware::from_fn(json_error_middleware))
-        .with_state(state);
+        .with_state(manager);
 
     (docs, router)
 }
 
 async fn busy_threshold_handler(
-    axum::extract::State(state): axum::extract::State<Arc<service_v2::State>>,
+    axum::extract::State(manager): axum::extract::State<Arc<ModelManager>>,
     Json(request): Json<BusyThresholdRequest>,
 ) -> impl IntoResponse {
-    // Validate active decode blocks threshold range if provided (must be 0.0-1.0)
-    if let Some(threshold) = request.active_decode_blocks_threshold
-        && !(0.0..=1.0).contains(&threshold)
-    {
+    let requested_config = LoadThresholdConfig {
+        active_decode_blocks_threshold: request.active_decode_blocks_threshold,
+        active_prefill_tokens_threshold: request.active_prefill_tokens_threshold,
+        active_prefill_tokens_threshold_frac: request.active_prefill_tokens_threshold_frac,
+    };
+    if let Err(error) = requested_config.validate() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!(ErrorResponse {
-                error: format!(
-                    "active_decode_blocks_threshold must be between 0.0 and 1.0, got {}",
-                    threshold
-                ),
-            })),
+            Json(serde_json::json!(ErrorResponse { error })),
         );
     }
 
-    let manager = state.manager();
-
     // Build LoadThresholdConfig from request if any threshold is being set
-    let is_setting = request.active_decode_blocks_threshold.is_some()
-        || request.active_prefill_tokens_threshold.is_some()
-        || request.active_prefill_tokens_threshold_frac.is_some();
-
-    let update_config = if is_setting {
-        Some(LoadThresholdConfig {
-            active_decode_blocks_threshold: request.active_decode_blocks_threshold,
-            active_prefill_tokens_threshold: request.active_prefill_tokens_threshold,
-            active_prefill_tokens_threshold_frac: request.active_prefill_tokens_threshold_frac,
-        })
-    } else {
-        None
-    };
+    let is_setting = requested_config.is_configured();
+    let update_config = is_setting.then_some(requested_config);
 
     // Get or set the thresholds via the model's worker monitor
     let config = manager.load_threshold_config(&request.model, update_config.as_ref());
@@ -185,6 +174,19 @@ async fn busy_threshold_handler(
             Json(serde_json::json!(ErrorResponse {
                 error: format!(
                     "Model '{}' not found. Thresholds can only be set for discovered models.",
+                    request.model
+                ),
+            })),
+        );
+    }
+
+    if is_setting && !manager.accepts_load_thresholds(&request.model) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!(ErrorResponse {
+                error: format!(
+                    "Model '{}' is served in direct routing mode, where the caller picks \
+                     workers and this frontend ignores busy thresholds.",
                     request.model
                 ),
             })),
@@ -223,9 +225,8 @@ async fn busy_threshold_handler(
 }
 
 async fn list_busy_thresholds_handler(
-    axum::extract::State(state): axum::extract::State<Arc<service_v2::State>>,
+    axum::extract::State(manager): axum::extract::State<Arc<ModelManager>>,
 ) -> impl IntoResponse {
-    let manager = state.manager();
     let thresholds = manager.list_busy_thresholds();
 
     let response = ListBusyThresholdsResponse {

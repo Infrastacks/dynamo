@@ -4,28 +4,29 @@
 import logging
 import re
 from typing import Tuple
+from uuid import uuid4
 
-import yaml
-
-from dynamo.planner.defaults import SubComponentType
+from dynamo.planner.config.defaults import SubComponentType
 from dynamo.profiler.utils.config import (
+    Component,
     Config,
     append_argument,
     break_arguments,
-    get_service_name_by_type,
-    get_worker_service_from_config,
+    find_main_container,
+    get_component_by_name,
+    get_component_name_by_type,
+    get_main_container,
+    get_worker_component_from_config,
     remove_valued_arguments,
     set_argument_value,
-    setup_worker_service_resources,
+    set_unique_argument_value,
+    setup_worker_component_resources,
     update_image,
     validate_and_get_worker_args,
 )
 from dynamo.profiler.utils.config_modifiers.protocol import BaseConfigModifier
-from dynamo.profiler.utils.defaults import (
-    DYNAMO_RUN_DEFAULT_PORT,
-    EngineType,
-    resolve_deploy_path,
-)
+from dynamo.profiler.utils.defaults import DYNAMO_RUN_DEFAULT_PORT, EngineType
+from dynamo.profiler.utils.dgd_template import load_dgd_template
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -37,11 +38,151 @@ formatter = logging.Formatter(
 console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
-DEFAULT_SGLANG_DISAGG_CONFIG_PATH = resolve_deploy_path(
-    "examples/backends/sglang/deploy/disagg.yaml"
-)
-DEFAULT_SGLANG_AGG_CONFIG_PATH = resolve_deploy_path(
-    "examples/backends/sglang/deploy/agg.yaml"
+
+def _arg_value_any(args: list[str], keys: tuple[str, ...]) -> str | None:
+    for idx in range(len(args) - 1, -1, -1):
+        arg = args[idx]
+        for key in keys:
+            if arg.startswith(f"{key}="):
+                return arg.split("=", 1)[1]
+            if arg == key:
+                return args[idx + 1] if idx + 1 < len(args) else None
+    return None
+
+
+def _arg_value(args: list[str], key: str) -> str | None:
+    return _arg_value_any(args, (key,))
+
+
+def _int_arg_value(args: list[str], keys: tuple[str, ...], default: int) -> int:
+    try:
+        return int(_arg_value_any(args, keys) or "")
+    except ValueError:
+        return default
+
+
+def _has_arg(args: list[str], key: str) -> bool:
+    return any(arg == key or arg.startswith(f"{key}=") for arg in args)
+
+
+# SGLang 0.5.21 removed these aliases, which argparse now rejects as ambiguous;
+# generator templates still emit them, so map each to the -decode form it meant.
+_LEGACY_CUDA_GRAPH_ARGS = {
+    "--cuda-graph-bs": "--cuda-graph-bs-decode",
+    "--cuda-graph-max-bs": "--cuda-graph-max-bs-decode",
+}
+
+
+def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
+    renamed: list[str] = []
+    for arg in break_arguments(args):
+        name, sep, value = arg.partition("=")
+        new_name = _LEGACY_CUDA_GRAPH_ARGS.get(name)
+        if new_name is not None:
+            logger.info("Renaming removed SGLang arg %s to %s", name, new_name)
+            arg = f"{new_name}{sep}{value}"
+        renamed.append(arg)
+    return renamed
+
+
+def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
+    args = list(args)
+    parsed_args = break_arguments(args)
+    if _has_arg(parsed_args, "--cuda-graph-bs-decode") or _has_arg(
+        parsed_args, "--disable-cuda-graph"
+    ):
+        return args
+
+    max_running_requests = _arg_value(parsed_args, "--max-running-requests")
+    try:
+        max_running_requests_int = int(max_running_requests or "")
+    except ValueError:
+        return args
+
+    if max_running_requests_int == 1:
+        dp_size = _int_arg_value(
+            parsed_args,
+            ("--data-parallel-size", "--dp-size", "--dp"),
+            default=1,
+        )
+        safe_bs = max(1, dp_size)
+        args = append_argument(args, ["--cuda-graph-bs-decode", str(safe_bs)])
+    return args
+
+
+def _normalize_prefill_dp_limits(args: list[str]) -> list[str]:
+    """Keep SGLang's per-rank request limit positive under DP attention."""
+    args = _ensure_safe_prefill_cuda_graph_bs(args)
+    parsed_args = break_arguments(args)
+    if not _has_arg(parsed_args, "--enable-dp-attention"):
+        return args
+
+    dp_size_value = _arg_value_any(
+        parsed_args,
+        ("--data-parallel-size", "--dp-size", "--dp"),
+    )
+    if dp_size_value is None:
+        if any(
+            _has_arg(parsed_args, key)
+            for key in ("--data-parallel-size", "--dp-size", "--dp")
+        ):
+            raise ValueError("SGLang data parallel size must have an integer value")
+        dp_size = 1
+    else:
+        try:
+            dp_size = int(dp_size_value)
+        except ValueError as exc:
+            raise ValueError(
+                "SGLang data parallel size must be an integer, "
+                f"got {dp_size_value!r}"
+            ) from exc
+        if dp_size <= 0:
+            raise ValueError(
+                f"SGLang data parallel size must be greater than zero, got {dp_size}"
+            )
+
+    max_running_requests = _arg_value(parsed_args, "--max-running-requests")
+    if max_running_requests is None:
+        if _has_arg(parsed_args, "--max-running-requests"):
+            raise ValueError("SGLang --max-running-requests must have an integer value")
+        return args
+
+    try:
+        max_running_requests_int = int(max_running_requests)
+    except ValueError as exc:
+        raise ValueError(
+            "SGLang --max-running-requests must be an integer, "
+            f"got {max_running_requests!r}"
+        ) from exc
+    if max_running_requests_int <= 0:
+        raise ValueError(
+            "SGLang --max-running-requests must be greater than zero, "
+            f"got {max_running_requests_int}"
+        )
+
+    if max_running_requests_int >= dp_size:
+        return args
+
+    logger.warning(
+        "Clamping SGLang prefill --max-running-requests from %d to attention "
+        "DP size %d so every DP rank can admit a request.",
+        max_running_requests_int,
+        dp_size,
+    )
+    return set_unique_argument_value(
+        parsed_args, "--max-running-requests", str(dp_size)
+    )
+
+
+# Disagg blueprint defaults that AIC engine tuning may omit. SGLang binds the
+# prefill bootstrap server to --host, whose default (127.0.0.1) decode workers
+# in other pods cannot reach. Without a fixed bootstrap port, dynamo.sglang
+# reserves a free one per process, and SGLang before 0.5.12 does not sync rank
+# 0's port to the other ranks of a multinode prefill worker.
+_DISAGG_DEFAULT_ARGS = (
+    ("--disaggregation-transfer-backend", "nixl"),
+    ("--disaggregation-bootstrap-port", "12345"),
+    ("--host", "0.0.0.0"),
 )
 
 
@@ -50,18 +191,45 @@ class SGLangConfigModifier(BaseConfigModifier):
 
     @classmethod
     def load_default_config(cls, mode: str = "disagg") -> dict:
-        path = (
-            DEFAULT_SGLANG_AGG_CONFIG_PATH
-            if mode == "agg"
-            else DEFAULT_SGLANG_DISAGG_CONFIG_PATH
-        )
-        with open(path, "r") as f:
-            return yaml.safe_load(f)
+        return load_dgd_template(cls.BACKEND, mode)
 
     @classmethod
     def update_image(cls, config, image: str) -> dict:
-        """Update container image for all DGD services (frontend, planner, workers)."""
+        """Update container image for all DGD components."""
         return update_image(config, image)
+
+    @classmethod
+    def _finalize_disagg_cli_args(
+        cls, args: list[str], role: SubComponentType
+    ) -> list[str]:
+        if role == SubComponentType.PREFILL:
+            # Rename before the prefill safety check so it sees generated values.
+            args = _normalize_prefill_dp_limits(_rename_legacy_cuda_graph_args(args))
+        # SGLang treats a missing --disaggregation-mode as aggregated serving.
+        finalized = set_unique_argument_value(
+            break_arguments(args), "--disaggregation-mode", role.value
+        )
+        for key, value in _DISAGG_DEFAULT_ARGS:
+            if not _has_arg(finalized, key):
+                finalized = append_argument(finalized, [key, value])
+        return finalized
+
+    @classmethod
+    def _apply_worker_config(
+        cls,
+        component: Component,
+        cli_args: list[str],
+        replicas: int,
+        gpus: int,
+        num_gpus_per_node: int | None = None,
+    ) -> None:
+        super()._apply_worker_config(
+            component,
+            _rename_legacy_cuda_graph_args(cli_args),
+            replicas,
+            gpus,
+            num_gpus_per_node=num_gpus_per_node,
+        )
 
     @classmethod
     def convert_config(
@@ -73,31 +241,37 @@ class SGLangConfigModifier(BaseConfigModifier):
         cfg = Config.model_validate(config)
 
         # set metadata name
-        cfg.metadata.name = "sglang-agg"
+        cfg.metadata.name = f"sglang-agg-{uuid4().hex[:8]}"
 
-        # disable planner
-        if "Planner" in cfg.spec.services:
-            del cfg.spec.services["Planner"]
+        cfg.spec.components = [
+            component
+            for component in cfg.spec.components
+            if component.component_type != "planner"
+        ]
 
         if target == EngineType.PREFILL:
-            # Get service names by inferring from subComponentType first
-            prefill_service_name = get_service_name_by_type(
+            prefill_component_name = get_component_name_by_type(
                 cfg, "sglang", SubComponentType.PREFILL
             )
-            decode_service_name = get_service_name_by_type(
+            decode_component_name = get_component_name_by_type(
                 cfg, "sglang", SubComponentType.DECODE
             )
 
-            # convert prefill worker into decode worker
-            cfg.spec.services[decode_service_name] = cfg.spec.services[
-                prefill_service_name
-            ]
-            del cfg.spec.services[prefill_service_name]
+            prefill_component = get_component_by_name(cfg, prefill_component_name)
+            if prefill_component is None:
+                raise ValueError(
+                    f"Missing prefill component {prefill_component_name!r}"
+                )
+            if prefill_component_name != decode_component_name:
+                cfg.spec.components = [
+                    component
+                    for component in cfg.spec.components
+                    if component.name != decode_component_name
+                ]
+            prefill_component.name = decode_component_name
+            prefill_component.component_type = "decode"
 
-            # Set subComponentType for aggregated mode (using decode worker for prefill-only)
-            cfg.spec.services[decode_service_name].subComponentType = "decode"
-
-            worker_service = get_worker_service_from_config(
+            worker_service = get_worker_component_from_config(
                 cfg,
                 backend="sglang",
                 sub_component_type=SubComponentType.DECODE,
@@ -114,24 +288,28 @@ class SGLangConfigModifier(BaseConfigModifier):
             if "--disable-radix-cache" not in args:
                 args = append_argument(args, "--disable-radix-cache")
 
-            worker_service.extraPodSpec.mainContainer.args = args
+            get_main_container(worker_service).args = args
 
         elif target == EngineType.DECODE:
-            # Get service names by inferring from subComponentType first
-            prefill_service_name = get_service_name_by_type(
+            prefill_component_name = get_component_name_by_type(
                 cfg, "sglang", SubComponentType.PREFILL
             )
-            decode_service_name = get_service_name_by_type(
+            decode_component_name = get_component_name_by_type(
                 cfg, "sglang", SubComponentType.DECODE
             )
 
-            # delete prefill worker
-            del cfg.spec.services[prefill_service_name]
+            if prefill_component_name != decode_component_name:
+                cfg.spec.components = [
+                    component
+                    for component in cfg.spec.components
+                    if component.name != prefill_component_name
+                ]
+            decode_component = get_component_by_name(cfg, decode_component_name)
+            if decode_component is None:
+                raise ValueError(f"Missing decode component {decode_component_name!r}")
+            decode_component.component_type = "decode"
 
-            # Set subComponentType for aggregated decode-only mode
-            cfg.spec.services[decode_service_name].subComponentType = "decode"
-
-            worker_service = get_worker_service_from_config(
+            worker_service = get_worker_component_from_config(
                 cfg,
                 backend="sglang",
                 sub_component_type=SubComponentType.DECODE,
@@ -158,15 +336,19 @@ class SGLangConfigModifier(BaseConfigModifier):
                         args, ["--load-balance-method", "round_robin"]
                     )
 
-            worker_service.extraPodSpec.mainContainer.args = args
+            get_main_container(worker_service).args = args
 
         # set num workers to 1
         # Use the inferred decode service name
-        final_decode_service_name = get_service_name_by_type(
+        final_decode_component_name = get_component_name_by_type(
             cfg, "sglang", SubComponentType.DECODE
         )
-        decode_worker_config = cfg.spec.services[final_decode_service_name]
-        decode_worker_config.replicas = 1
+        decode_component = get_component_by_name(cfg, final_decode_component_name)
+        if decode_component is None:
+            raise ValueError(
+                f"Missing decode component {final_decode_component_name!r}"
+            )
+        decode_component.replicas = 1
 
         return cfg.model_dump()
 
@@ -176,14 +358,16 @@ class SGLangConfigModifier(BaseConfigModifier):
         config: dict,
         tp_size: int,
         component_type: SubComponentType = SubComponentType.DECODE,
+        *,
+        num_gpus_per_node: int | None = None,
     ) -> dict:
         cfg = Config.model_validate(config)
-        worker_service = get_worker_service_from_config(
+        worker_service = get_worker_component_from_config(
             cfg, backend="sglang", sub_component_type=component_type
         )
 
         # Set up resources
-        setup_worker_service_resources(worker_service, tp_size)
+        setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
 
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="sglang")
@@ -203,7 +387,7 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--dp-size")
         args = remove_valued_arguments(args, "--data-parallel-size")
 
-        worker_service.extraPodSpec.mainContainer.args = args
+        get_main_container(worker_service).args = args
         return cfg.model_dump()
 
     @classmethod
@@ -215,12 +399,12 @@ class SGLangConfigModifier(BaseConfigModifier):
         component_type: SubComponentType = SubComponentType.DECODE,
     ) -> dict:
         cfg = Config.model_validate(config)
-        worker_service = get_worker_service_from_config(
+        worker_service = get_worker_component_from_config(
             cfg, backend="sglang", sub_component_type=component_type
         )
 
         # Set up resources with multinode configuration
-        setup_worker_service_resources(worker_service, tep_size, num_gpus_per_node)
+        setup_worker_component_resources(worker_service, tep_size, num_gpus_per_node)
 
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="sglang")
@@ -244,7 +428,7 @@ class SGLangConfigModifier(BaseConfigModifier):
         if "--enable-dp-attention" in args:
             args.remove("--enable-dp-attention")
 
-        worker_service.extraPodSpec.mainContainer.args = args
+        get_main_container(worker_service).args = args
         return cfg.model_dump()
 
     @classmethod
@@ -256,12 +440,12 @@ class SGLangConfigModifier(BaseConfigModifier):
         component_type: SubComponentType = SubComponentType.DECODE,
     ) -> dict:
         cfg = Config.model_validate(config)
-        worker_service = get_worker_service_from_config(
+        worker_service = get_worker_component_from_config(
             cfg, backend="sglang", sub_component_type=component_type
         )
 
         # Set up resources with multinode configuration
-        setup_worker_service_resources(worker_service, dep_size, num_gpus_per_node)
+        setup_worker_component_resources(worker_service, dep_size, num_gpus_per_node)
 
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="sglang")
@@ -285,13 +469,13 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--ep-size")
         args = remove_valued_arguments(args, "--expert-parallel-size")
 
-        worker_service.extraPodSpec.mainContainer.args = args
+        get_main_container(worker_service).args = args
         return cfg.model_dump()
 
     @classmethod
     def get_model_name(cls, config: dict) -> Tuple[str, str]:
         cfg = Config.model_validate(config)
-        worker_service = get_worker_service_from_config(cfg, backend="sglang")
+        worker_service = get_worker_component_from_config(cfg, backend="sglang")
         args = validate_and_get_worker_args(worker_service, backend="sglang")
         args = break_arguments(args)
         return cls._get_model_name_and_path_from_args(args)
@@ -299,31 +483,37 @@ class SGLangConfigModifier(BaseConfigModifier):
     @classmethod
     def get_port(cls, config: dict) -> int:
         cfg = Config.model_validate(config)
-        frontend_service = cfg.spec.services.get("Frontend")
-        if (
-            not frontend_service
-            or not frontend_service.extraPodSpec
-            or not frontend_service.extraPodSpec.mainContainer
-        ):
+        frontend_component = get_component_by_name(cfg, "Frontend")
+        if frontend_component is None:
             logger.warning(
-                f"Frontend service or container not found, using default port: {DYNAMO_RUN_DEFAULT_PORT}"
+                "Frontend component not found, using default port: %s",
+                DYNAMO_RUN_DEFAULT_PORT,
             )
             return DYNAMO_RUN_DEFAULT_PORT
 
-        args = frontend_service.extraPodSpec.mainContainer.args
+        main_container = find_main_container(frontend_component)
+        if main_container is None:
+            logger.warning(
+                "Frontend main container not found, using default port: %s",
+                DYNAMO_RUN_DEFAULT_PORT,
+            )
+            return DYNAMO_RUN_DEFAULT_PORT
+
+        args = main_container.args
         if not args:
             logger.warning(
-                f"No args found in Frontend configuration, using default port: {DYNAMO_RUN_DEFAULT_PORT}"
+                "No args found in Frontend configuration, using default port: %s",
+                DYNAMO_RUN_DEFAULT_PORT,
             )
             return DYNAMO_RUN_DEFAULT_PORT
 
         args = break_arguments(args)
         try:
-            idx = args.index("--http-port")
-            return int(args[idx + 1])
-        except (ValueError, IndexError):
+            return int(_arg_value(args, "--http-port") or "")
+        except ValueError:
             logger.warning(
-                f"Port not found in configuration args, using default port: {DYNAMO_RUN_DEFAULT_PORT}"
+                "Port not found in configuration args, using default port: %s",
+                DYNAMO_RUN_DEFAULT_PORT,
             )
             return DYNAMO_RUN_DEFAULT_PORT
 
@@ -357,7 +547,7 @@ class SGLangConfigModifier(BaseConfigModifier):
         - Max tokens is applied as a total token cap to avoid chunked prefill.
         """
         cfg = Config.model_validate(config)
-        worker_service = get_worker_service_from_config(
+        worker_service = get_worker_component_from_config(
             cfg, backend="sglang", sub_component_type=component_type
         )
         args = validate_and_get_worker_args(worker_service, backend="sglang")
@@ -365,11 +555,80 @@ class SGLangConfigModifier(BaseConfigModifier):
 
         # Set max concurrency to control effective batch size
         args = set_argument_value(args, "--max-running-requests", str(max_batch_size))
+        args = _normalize_prefill_dp_limits(args)
 
         # Cap total tokens processed in a batch to avoid chunked prefill
         args = set_argument_value(args, "--chunked-prefill-size", str(max_num_tokens))
 
         args = append_argument(args, "--enable-dp-lm-head")
 
-        worker_service.extraPodSpec.mainContainer.args = args
+        get_main_container(worker_service).args = args
+        return cfg.model_dump()
+
+    @classmethod
+    def set_config_kv_cache(
+        cls,
+        config: dict,
+        block_size: int,
+        memory_fraction: float | None,
+        prefix_caching: bool,
+        num_gpu_blocks: int | None = None,
+        component_type: SubComponentType = SubComponentType.DECODE,
+    ) -> dict:
+        """Apply KV-cache block size, memory budget, and prefix-caching policy.
+
+        SGLang naming/polarity differs from vLLM, confirmed against the real
+        base template (--page-size) and real deploy examples/launch scripts
+        (--mem-fraction-static, present at examples/backends/sglang/deploy and
+        launch/_test_agg.sh). Prefix caching (SGLang: radix cache) defaults ON
+        and is a single-flag toggle, not a paired enable/disable flag like
+        vLLM -- presence of --disable-radix-cache means OFF, its absence means
+        the (default) ON state. Do not copy vLLM's flag names or polarity here.
+        """
+        cfg = Config.model_validate(config)
+        worker_service = get_worker_component_from_config(
+            cfg, backend="sglang", sub_component_type=component_type
+        )
+        args = validate_and_get_worker_args(worker_service, backend="sglang")
+        args = break_arguments(args)
+
+        if memory_fraction is None:
+            raise ValueError(
+                "SGLang direct rendering does not support fixed KV-cache blocks"
+            )
+        args = set_argument_value(args, "--page-size", str(block_size))
+        args = set_argument_value(args, "--mem-fraction-static", str(memory_fraction))
+
+        if "--disable-radix-cache" in args:
+            args.remove("--disable-radix-cache")
+        if not prefix_caching:
+            args = append_argument(args, "--disable-radix-cache")
+
+        get_main_container(worker_service).args = args
+        return cfg.model_dump()
+
+    @classmethod
+    def set_config_model(
+        cls,
+        config: dict,
+        model_name: str,
+        component_type: SubComponentType = SubComponentType.DECODE,
+    ) -> dict:
+        """Apply the evaluated Candidate's model to the worker's CLI args.
+
+        See VllmV1ConfigModifier.set_config_model for why this call exists:
+        without it, the base template's placeholder model name survives
+        untouched into the materialized DGD.
+        """
+        cfg = Config.model_validate(config)
+        worker_service = get_worker_component_from_config(
+            cfg, backend="sglang", sub_component_type=component_type
+        )
+        args = validate_and_get_worker_args(worker_service, backend="sglang")
+        args = break_arguments(args)
+
+        args = set_argument_value(args, cls.WORKER_MODEL_PATH_ARG, model_name)
+        args = set_argument_value(args, cls.WORKER_SERVED_MODEL_NAME_ARG, model_name)
+
+        get_main_container(worker_service).args = args
         return cfg.model_dump()
