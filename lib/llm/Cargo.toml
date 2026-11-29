@@ -28,6 +28,10 @@ mm-routing = ["dep:dynamo-multimodal", "dep:llm-multimodal", "dep:llm-tokenizer"
 request-trace-bench = []
 # S3 destination for the request-trace sink, reusing the existing object_store client.
 request-trace-s3 = []
+# FIPS 140-3 build; see the `fips` feature of dynamo-runtime for the fail-closed behavior.
+fips = ["dynamo-runtime/fips"]
+# Enables the mock confidential attestation provider. Test builds only; never in a release.
+testing-confidential = []
 
 [[bench]]
 name = "tokenizer_simple"
@@ -200,6 +204,10 @@ json-five = { version = "0.3" }
 # media loading in the preprocessor
 reqwest = { workspace = true }
 base64 = { version = "0.22" }
+aws-lc-rs = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+zeroize = { workspace = true }
 image = { version = "0.25", features = ["serde"] }
 libloading = "0.8"
 # Track the in-tree FFmpeg major (container/context.yaml ffmpeg_version): these

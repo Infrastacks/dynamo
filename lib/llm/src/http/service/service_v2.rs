@@ -24,6 +24,7 @@ use super::metrics::{
     register_model_ready_metric,
 };
 use super::worker_metrics::register_worker_metrics;
+use crate::confidential::ConfidentialState;
 use crate::discovery::ModelManager;
 use crate::endpoint_type::EndpointType;
 use crate::kv_router::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
@@ -206,6 +207,8 @@ pub struct State {
     systemone_max_input_tokens: usize,
     systemone_request_timeout: Duration,
     metering: Option<Arc<MeteringCollector>>,
+    /// Confidential (TEE) mode state; `None` when `DYN_CONFIDENTIAL_MODE` is off.
+    confidential: Option<Arc<ConfidentialState>>,
 }
 
 const DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES: usize = 256;
@@ -267,6 +270,7 @@ struct StateConfig {
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
     migration_limit: u32,
+    confidential: Option<Arc<ConfidentialState>>,
 }
 
 fn parse_sse_keep_alive(value: Result<String, std::env::VarError>) -> Option<Duration> {
@@ -590,7 +594,19 @@ impl State {
                 MAX_SYSTEMONE_REQUEST_TIMEOUT_SECS,
             ) as u64),
             metering,
+            confidential: config.confidential,
         }
+    }
+
+    /// True when confidential (TEE) mode is active: handlers log no request,
+    /// response, or error-body content and the server sets the cache salt.
+    pub fn confidential_mode(&self) -> bool {
+        self.confidential.is_some()
+    }
+
+    /// Confidential-mode state, when active.
+    pub fn confidential(&self) -> Option<&Arc<ConfidentialState>> {
+        self.confidential.as_ref()
     }
 
     /// Get the metering collector, if metering is enabled.
@@ -1070,11 +1086,40 @@ impl HttpService {
         cancel_token: CancellationToken,
         listener: Option<tokio::net::TcpListener>,
     ) -> Result<()> {
-        if self.tls_client_ca_cert_path.is_some() && !self.enable_tls {
+        let confidential = self.state.confidential();
+        if self.tls_client_ca_cert_path.is_some() && !self.enable_tls && confidential.is_none() {
             anyhow::bail!("TLS must be enabled when a client CA certificate is configured");
         }
 
-        let server = HttpServer::prepare(
+        let tls_config = match confidential {
+            Some(confidential) => {
+                if self.tls_cert_path.is_some() || self.tls_key_path.is_some() {
+                    tracing::warn!(
+                        "confidential mode serves its ephemeral in-memory certificate; \
+                         the configured TLS certificate and key files are not used"
+                    );
+                }
+                let policy = dynamo_runtime::tls_utils::TlsPolicy {
+                    confidential_mode: true,
+                    ..dynamo_runtime::tls_utils::TlsPolicy::from_env()
+                };
+                Some(
+                    dynamo_runtime::tls_utils::server_tls_config_with_options(
+                        dynamo_runtime::tls_utils::ServerTlsOptions {
+                            cert_source: dynamo_runtime::tls_utils::ServerCertSource::Resolver(
+                                confidential.cert_resolver(),
+                            ),
+                            client_ca_cert_path: self.tls_client_ca_cert_path.as_deref(),
+                            policy,
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("building confidential TLS config: {e:#}"))?,
+                )
+            }
+            None => None,
+        };
+
+        let server = HttpServer::prepare_with_tls_config(
             self.router.clone(),
             HttpServerConfig {
                 host: self.host.clone(),
@@ -1085,6 +1130,7 @@ impl HttpService {
                 tls_client_ca_cert_path: self.tls_client_ca_cert_path.clone(),
             },
             listener,
+            tls_config,
         )
         .await?;
         // Telemetry continues during drain and stops on every service exit path.
@@ -1387,6 +1433,14 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
+        // Confidential mode always serves TLS with its ephemeral identity, so the
+        // client-facing listener is never plaintext.
+        let confidential = ConfidentialState::from_env(true)?;
+        if confidential.is_some() && (config.enable_rl || env_is_truthy("DYN_ENABLE_RL")) {
+            anyhow::bail!(
+                "RL worker discovery serves plaintext HTTP and is not allowed in confidential mode"
+            );
+        }
         let state = Arc::new(State::new(
             model_manager,
             discovery_client,
@@ -1400,6 +1454,7 @@ impl HttpServiceConfigBuilder {
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
                 migration_limit: config.migration_limit,
+                confidential: confidential.clone(),
             },
         ));
         state
@@ -1502,6 +1557,10 @@ impl HttpServiceConfigBuilder {
             super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
             super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
         ];
+        if let Some(confidential) = confidential {
+            system_routes
+                .push(crate::confidential::attestation_route_set(confidential)?.into_parts());
+        }
         for extension in &config.frontend_route_extensions {
             let route_set = extension(FrontendExtensionContext::new(state.clone()))?;
             system_routes.push(route_set.into_parts());

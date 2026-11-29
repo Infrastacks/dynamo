@@ -167,11 +167,27 @@ impl HttpServer {
         config: HttpServerConfig,
         listener: Option<TcpListener>,
     ) -> Result<Self> {
+        Self::prepare_with_tls_config(router, config, listener, None).await
+    }
+
+    /// Like [`Self::prepare`], but `tls_config`, when `Some`, is served instead
+    /// of a config built from the certificate paths in `config`. This serves an
+    /// in-memory identity that never touches disk.
+    pub async fn prepare_with_tls_config(
+        router: Router,
+        config: HttpServerConfig,
+        listener: Option<TcpListener>,
+        tls_config: Option<tokio_rustls::rustls::ServerConfig>,
+    ) -> Result<Self> {
         let address = format!("{}:{}", config.host, config.port);
-        let protocol = if config.enable_tls { "HTTPS" } else { "HTTP" };
+        let enable_tls = config.enable_tls || tls_config.is_some();
+        let protocol = if enable_tls { "HTTPS" } else { "HTTP" };
         tracing::info!(protocol, address, "Starting HTTP(S) service");
 
-        let tls = if config.enable_tls {
+        let tls = if let Some(mut server_config) = tls_config {
+            server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Some(tokio_rustls::TlsAcceptor::from(Arc::new(server_config)))
+        } else if config.enable_tls {
             let cert_path = config
                 .tls_cert_path
                 .as_ref()

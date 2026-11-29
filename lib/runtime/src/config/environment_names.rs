@@ -1100,6 +1100,50 @@ pub mod mocker {
     pub const DYN_MOCKER_SYNC_DIRECT: &str = "DYN_MOCKER_SYNC_DIRECT";
 }
 
+/// FIPS 140-3 compliance environment variables
+pub mod fips {
+    /// Require FIPS 140-3 validated cryptography and TLS 1.3 on every TLS config.
+    /// A binary built without the `fips` feature refuses to build TLS configs.
+    pub const DYN_FIPS_MODE: &str = "DYN_FIPS_MODE";
+
+    /// Development escape hatch: let `DYN_FIPS_MODE` run on a binary without a
+    /// validated module. Never set this in a regulated deployment.
+    pub const DYN_FIPS_ALLOW_UNVALIDATED_DEV: &str = "DYN_FIPS_ALLOW_UNVALIDATED_DEV";
+}
+
+/// Confidential-computing (TEE) mode environment variables
+pub mod confidential {
+    /// Enable confidential mode: attested ephemeral identity, TLS 1.3 only,
+    /// zero-content logging, and server-enforced `cache_salt`.
+    pub const DYN_CONFIDENTIAL_MODE: &str = "DYN_CONFIDENTIAL_MODE";
+
+    /// Hardware attestation mode: `sev-snp-h100`, `tdx-h100`, or `blackwell-cc`.
+    /// Unset means detect from the guest devices. `mock` is accepted only by test builds.
+    pub const DYN_CONFIDENTIAL_ATTESTATION_MODE: &str = "DYN_CONFIDENTIAL_ATTESTATION_MODE";
+
+    /// SHA-256 (64 hex chars) of the served model weight manifest.
+    pub const DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256: &str =
+        "DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256";
+
+    /// Container image digest (`sha256:<64 hex chars>`).
+    pub const DYN_CONFIDENTIAL_IMAGE_DIGEST: &str = "DYN_CONFIDENTIAL_IMAGE_DIGEST";
+
+    /// Permit disaggregated (multi-node NIXL) serving on Blackwell CC hardware only.
+    pub const DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL: &str =
+        "DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL";
+
+    /// KV offload mode: `disabled` (default) or `encrypted-enclave-only`.
+    pub const DYN_CONFIDENTIAL_KV_OFFLOAD_MODE: &str = "DYN_CONFIDENTIAL_KV_OFFLOAD_MODE";
+
+    /// Declared serving topology: `aggregated` (default), `single-cvm`,
+    /// `disaggregated`, or `blackwell-tee-io`.
+    pub const DYN_CONFIDENTIAL_DISAGGREGATION_MODE: &str = "DYN_CONFIDENTIAL_DISAGGREGATION_MODE";
+
+    /// Shared key (64 hex chars, 32 bytes) that verifies the `x-infrastacks-org-sig`
+    /// HMAC-SHA256 over `x-infrastacks-org-id`. Unset means no tenant header is trusted.
+    pub const DYN_CONFIDENTIAL_TENANT_HMAC_KEY: &str = "DYN_CONFIDENTIAL_TENANT_HMAC_KEY";
+}
+
 /// Testing environment variables
 pub mod testing {
     /// Enable queued-up request processing in tests
@@ -1348,6 +1392,18 @@ mod tests {
             // Mocker
             mocker::DYN_MOCKER_KV_CACHE_TRACE,
             mocker::DYN_MOCKER_SYNC_DIRECT,
+            // FIPS
+            fips::DYN_FIPS_MODE,
+            fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV,
+            // Confidential
+            confidential::DYN_CONFIDENTIAL_MODE,
+            confidential::DYN_CONFIDENTIAL_ATTESTATION_MODE,
+            confidential::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256,
+            confidential::DYN_CONFIDENTIAL_IMAGE_DIGEST,
+            confidential::DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL,
+            confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
+            confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
+            confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
             // Testing
             testing::DYN_QUEUED_UP_PROCESSING,
             testing::DYN_SOAK_RUN_DURATION,
@@ -1382,5 +1438,21 @@ mod tests {
         assert!(logging::otlp::OTEL_EXPORT_ENABLED.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_EXPORTER_OTLP_ENDPOINT.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_SERVICE_NAME.starts_with("OTEL_"));
+
+        // FIPS and confidential vars carry their own prefixes
+        assert!(fips::DYN_FIPS_MODE.starts_with("DYN_FIPS_"));
+        assert!(fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV.starts_with("DYN_FIPS_"));
+        for var in [
+            confidential::DYN_CONFIDENTIAL_MODE,
+            confidential::DYN_CONFIDENTIAL_ATTESTATION_MODE,
+            confidential::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256,
+            confidential::DYN_CONFIDENTIAL_IMAGE_DIGEST,
+            confidential::DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL,
+            confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
+            confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
+            confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
+        ] {
+            assert!(var.starts_with("DYN_CONFIDENTIAL_"), "{var}");
+        }
     }
 }

@@ -322,7 +322,13 @@ impl AnthropicHandlerError {
                 ErrorClass::Internal
             }
         };
-        if err.log_as_error() {
+        if crate::confidential::content_logging_redacted() {
+            if err.log_as_error() {
+                tracing::error!(status = %status, "Anthropic {err}");
+            } else {
+                tracing::debug!(status = %status, "Anthropic {err}");
+            }
+        } else if err.log_as_error() {
             tracing::error!(status = %status, "Anthropic {err}: {details}");
         } else {
             tracing::debug!(status = %status, "Anthropic {err}: {details}");
@@ -612,7 +618,11 @@ async fn anthropic_messages(
     let metric_model = state.manager().metric_model_for(&model).to_string();
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    tracing::trace!("Received Anthropic messages request: {:?}", &*request);
+    if state.confidential_mode() {
+        tracing::trace!(request_id, "Received Anthropic messages request");
+    } else {
+        tracing::trace!("Received Anthropic messages request: {:?}", &*request);
+    }
 
     let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
@@ -665,11 +675,18 @@ async fn anthropic_messages(
 
     // Convert Anthropic request -> UnifiedRequest -> Chat Completion request
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
-        tracing::error!(
-            request_id,
-            error = %e,
-            "Failed to convert AnthropicCreateMessageRequest to UnifiedRequest",
-        );
+        if state.confidential_mode() {
+            tracing::error!(
+                request_id,
+                "Failed to convert AnthropicCreateMessageRequest to UnifiedRequest",
+            );
+        } else {
+            tracing::error!(
+                request_id,
+                error = %e,
+                "Failed to convert AnthropicCreateMessageRequest to UnifiedRequest",
+            );
+        }
         AnthropicHandlerError::validation(format!("Failed to convert request: {e}"))
             .into_marked_response(&mut inflight_guard)
     })?;
@@ -680,6 +697,22 @@ async fn anthropic_messages(
     let anthropic_ctx = unified_request.anthropic_context().cloned();
     let mut chat_request = unified_request.into_inner();
     apply_anthropic_nvext_policy(&mut chat_request, &headers, state.nvext_enabled());
+    if let Some(confidential) = state.confidential() {
+        chat_request.nvext =
+            match confidential.enforce_cache_salt(chat_request.nvext.take(), &headers) {
+                Ok(nvext) => Some(nvext),
+                Err(_) => {
+                    return Err(AnthropicHandlerError::new(
+                        ErrorClass::Internal,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "failed to derive the request cache salt",
+                        ErrorType::Internal,
+                    )
+                    .into_marked_response(&mut inflight_guard));
+                }
+            };
+    }
     // Native Anthropic stop reporting needs this internal metadata even when
     // client extensions are disabled. The converters consume it, never emit nvext.
     let fields = chat_request
@@ -1446,7 +1479,13 @@ fn anthropic_sanitized_error_with_details_unrecorded(
     details: impl std::fmt::Display,
 ) -> Response {
     let status = err.status();
-    if err.log_as_error() {
+    if crate::confidential::content_logging_redacted() {
+        if err.log_as_error() {
+            tracing::error!(status = %status, "Anthropic {err}");
+        } else {
+            tracing::debug!(status = %status, "Anthropic {err}");
+        }
+    } else if err.log_as_error() {
         tracing::error!(status = %status, "Anthropic {err}: {details}");
     } else {
         tracing::debug!(status = %status, "Anthropic {err}: {details}");

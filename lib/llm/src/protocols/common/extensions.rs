@@ -500,6 +500,43 @@ pub fn apply_cache_salt_header_override(
     Some(nvext)
 }
 
+/// Longest tenant ID that [`enforce_confidential_cache_salt`] derives a tenant salt from.
+pub const MAX_CONFIDENTIAL_TENANT_ID_LEN: usize = 256;
+
+/// Confidential mode: set the cache salt from the authenticated tenant, never from the client.
+///
+/// `tenant_id` must already be authenticated (see
+/// [`crate::confidential::authenticated_tenant_id`]); pass `None` for an unverified one.
+/// Any client `nvext.cache_salt` (or value taken from a cache-salt header) is
+/// overwritten. With a tenant ID, the salt is `hex(HMAC-SHA256(hmac_key, tenant_id))`,
+/// so one tenant's requests share KV prefixes and no other tenant can match them.
+/// Without a tenant ID (or with one longer than [`MAX_CONFIDENTIAL_TENANT_ID_LEN`]),
+/// the salt is 32 random bytes, so the request shares no KV prefix with any other.
+pub fn enforce_confidential_cache_salt(
+    nvext: Option<NvExt>,
+    tenant_id: Option<&str>,
+    hmac_key: &[u8; 32],
+) -> anyhow::Result<NvExt> {
+    let mut nvext = nvext.unwrap_or_default();
+    let tenant_id = tenant_id
+        .map(str::trim)
+        .filter(|tenant| !tenant.is_empty() && tenant.len() <= MAX_CONFIDENTIAL_TENANT_ID_LEN);
+    let salt = match tenant_id {
+        Some(tenant) => {
+            let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, hmac_key);
+            crate::confidential::hex_lower(aws_lc_rs::hmac::sign(&key, tenant.as_bytes()).as_ref())
+        }
+        None => {
+            let mut random = [0u8; 32];
+            aws_lc_rs::rand::fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("generating a per-request cache salt"))?;
+            crate::confidential::hex_lower(&random)
+        }
+    };
+    nvext.cache_salt = Some(salt);
+    Ok(nvext)
+}
+
 /// Remove all NvExt fields except a non-empty cache salt.
 pub fn retain_cache_salt(nvext: Option<NvExt>) -> Option<NvExt> {
     nvext.and_then(|nvext| {
@@ -972,6 +1009,84 @@ pub(crate) fn validate_metadata_upload_stop_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CONFIDENTIAL_KEY: [u8; 32] = [7; 32];
+
+    /// Golden vector computed independently with Python `hmac` + `hashlib`.
+    #[test]
+    fn confidential_cache_salt_matches_hmac_golden_vector() {
+        let nvext =
+            enforce_confidential_cache_salt(None, Some("org_golden"), &CONFIDENTIAL_KEY).unwrap();
+        assert_eq!(
+            nvext.cache_salt.as_deref(),
+            Some("346ddc494e69a376c4218b0bee076b09aec78ac4cc0c9c47e64f790f4539e3c1")
+        );
+    }
+
+    #[test]
+    fn confidential_cache_salt_ignores_client_salt_and_keeps_other_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_TENANT_ID, "victim".parse().unwrap());
+        let client = apply_frontend_nvext_policy(
+            Some(NvExt {
+                cache_salt: Some("victim".to_string()),
+                backend_instance_id: Some(9),
+                ..Default::default()
+            }),
+            &headers,
+            true,
+        );
+        assert_eq!(
+            client.as_ref().unwrap().cache_salt.as_deref(),
+            Some("victim")
+        );
+
+        let enforced =
+            enforce_confidential_cache_salt(client, Some("org_a"), &CONFIDENTIAL_KEY).unwrap();
+        let expected = enforce_confidential_cache_salt(None, Some("org_a"), &CONFIDENTIAL_KEY)
+            .unwrap()
+            .cache_salt;
+        assert_eq!(enforced.cache_salt, expected);
+        assert_ne!(enforced.cache_salt.as_deref(), Some("victim"));
+        assert_eq!(enforced.backend_instance_id, Some(9));
+    }
+
+    #[test]
+    fn confidential_cache_salt_separates_tenants_and_keys() {
+        let salt = |tenant: &str, key: &[u8; 32]| {
+            enforce_confidential_cache_salt(None, Some(tenant), key)
+                .unwrap()
+                .cache_salt
+                .unwrap()
+        };
+        assert_eq!(
+            salt("org_a", &CONFIDENTIAL_KEY),
+            salt(" org_a ", &CONFIDENTIAL_KEY)
+        );
+        assert_ne!(
+            salt("org_a", &CONFIDENTIAL_KEY),
+            salt("org_b", &CONFIDENTIAL_KEY)
+        );
+        assert_ne!(salt("org_a", &CONFIDENTIAL_KEY), salt("org_a", &[8; 32]));
+        assert_eq!(salt("org_a", &CONFIDENTIAL_KEY).len(), 64);
+    }
+
+    #[test]
+    fn confidential_cache_salt_is_random_without_a_usable_tenant() {
+        let long_tenant = "t".repeat(MAX_CONFIDENTIAL_TENANT_ID_LEN + 1);
+        for tenant in [None, Some(""), Some("   "), Some(long_tenant.as_str())] {
+            let a = enforce_confidential_cache_salt(None, tenant, &CONFIDENTIAL_KEY)
+                .unwrap()
+                .cache_salt
+                .unwrap();
+            let b = enforce_confidential_cache_salt(None, tenant, &CONFIDENTIAL_KEY)
+                .unwrap()
+                .cache_salt
+                .unwrap();
+            assert_eq!(a.len(), 64);
+            assert_ne!(a, b, "tenant {tenant:?} must not share a salt");
+        }
+    }
     use crate::protocols::agents::{
         HEADER_CLAUDE_CODE_AGENT_ID, HEADER_CLAUDE_CODE_PARENT_AGENT_ID,
         HEADER_CLAUDE_CODE_SESSION_ID, HEADER_CODEX_PARENT_THREAD_ID, HEADER_CODEX_THREAD_ID,

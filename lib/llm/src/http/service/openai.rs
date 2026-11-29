@@ -1328,6 +1328,36 @@ fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
 
 /// Warn once when the disabled NvExt policy discards a field or routing header.
 /// Honored cache salts and `x-tenant-id` headers do not cause this warning.
+/// Confidential mode: replace any client-chosen cache salt with the server-derived one.
+pub(super) fn enforce_confidential_nvext(
+    state: &service_v2::State,
+    nvext: Option<CommonNvExt>,
+    headers: &HeaderMap,
+) -> Result<Option<CommonNvExt>, ErrorResponse> {
+    let Some(confidential) = state.confidential() else {
+        return Ok(nvext);
+    };
+    confidential
+        .enforce_cache_salt(nvext, headers)
+        .map(Some)
+        .map_err(|_| ErrorMessage::internal_server_error("failed to derive the request cache salt"))
+}
+
+/// Log a backend error found before the response commits. Confidential mode
+/// logs only the status and error type, never the error body.
+fn log_backend_error(confidential: bool, request_id: &str, error_response: &ErrorResponse) {
+    if confidential {
+        tracing::error!(
+            request_id,
+            status = %error_response.0,
+            error_type = %error_response.1.error_type,
+            "Backend error detected"
+        );
+    } else {
+        tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+    }
+}
+
 pub(super) fn warn_nvext_disabled(endpoint: &str, discarded: bool) {
     if discarded {
         tracing::warn!(
@@ -1372,6 +1402,7 @@ async fn handler_completions(
     }
     request.nvext =
         apply_frontend_nvext_policy(request.nvext.take(), &headers, state.nvext_enabled());
+    request.nvext = enforce_confidential_nvext(&state, request.nvext.take(), &headers)?;
 
     // create the context for the request
     let request_id = get_or_create_request_id(&headers);
@@ -1634,7 +1665,7 @@ async fn completions_single(
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
             .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                log_backend_error(state.confidential_mode(), &request_id, &error_response);
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -2775,6 +2806,14 @@ async fn handler_chat_completions(
     }
     request.nvext =
         apply_frontend_nvext_policy(request.nvext.take(), &headers, state.nvext_enabled());
+    request.nvext = match enforce_confidential_nvext(&state, request.nvext.take(), &headers) {
+        Ok(nvext) => nvext,
+        Err(error) => {
+            lifecycle_request.record_session(&request_id, None);
+            terminal.finish(terminal_outcome_for_error_response(&error));
+            return Err(error);
+        }
+    };
 
     // Extract InfraStacks org-id header for metering
     let org_id = headers
@@ -3500,6 +3539,13 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
         tracing::debug!(
             request_id,
             "Client disconnected before the first backend event"
+        );
+    } else if crate::confidential::content_logging_redacted() {
+        tracing::error!(
+            request_id,
+            status = %error_response.0,
+            error_type = %error_response.1.error_type,
+            "Backend error detected"
         );
     } else {
         tracing::error!(
@@ -4268,7 +4314,11 @@ async fn chat_completions(
     let model = request.inner.model.clone();
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
-    tracing::trace!("Received chat completions request: {:?}", request.content());
+    if state.confidential_mode() {
+        tracing::trace!(request_id = %request.id(), "Received chat completions request");
+    } else {
+        tracing::trace!("Received chat completions request: {:?}", request.content());
+    }
 
     // Create inflight_guard early to ensure all errors (including validation) are counted
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -4729,7 +4779,7 @@ async fn chat_completions(
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
             .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                log_backend_error(state.confidential_mode(), &request_id, &error_response);
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -5006,6 +5056,7 @@ async fn handler_responses(
     }
     request.nvext =
         apply_frontend_nvext_policy(request.nvext.take(), &headers, state.nvext_enabled());
+    request.nvext = enforce_confidential_nvext(&state, request.nvext.take(), &headers)?;
 
     // create the context for the request
     let request_id = get_or_create_request_id(&headers);
@@ -5087,7 +5138,11 @@ async fn responses(
             request.inner.max_output_tokens = Some(template.max_completion_tokens);
         }
     }
-    tracing::trace!("Received responses request: {:?}", request.inner);
+    if state.confidential_mode() {
+        tracing::trace!(request_id = %request.id(), "Received responses request");
+    } else {
+        tracing::trace!("Received responses request: {:?}", request.inner);
+    }
 
     // Resolve an alias to its primary served name and rewrite the request so
     // engine routing, metrics, and the response model all use the canonical
@@ -5481,7 +5536,7 @@ async fn responses(
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
             .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                log_backend_error(state.confidential_mode(), &request_id, &error_response);
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;

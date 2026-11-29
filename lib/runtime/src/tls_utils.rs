@@ -15,46 +15,175 @@ use std::{
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::PrivateKeyDer;
 use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::sign::{CertifiedKey, SigningKey};
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig, SignatureScheme, SupportedProtocolVersion,
+};
 use rustls_pemfile::{certs, private_key};
 
-/// TLS handshake timeout, configurable via `DYN_TCP_TLS_HANDSHAKE_TIMEOUT_SECS` (default: 3s).
-pub fn handshake_timeout() -> std::time::Duration {
-    use crate::config::environment_names::tcp_response_stream::tls as env;
-    let secs = std::env::var(env::DYN_TCP_TLS_HANDSHAKE_TIMEOUT_SECS)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(3);
-    std::time::Duration::from_secs(secs)
+/// The crypto provider for every TLS config this module builds.
+///
+/// This is always the AWS-LC provider, so a development build and a `fips`
+/// build run the same code path. Only a `fips` build links the validated
+/// module; [`TlsPolicy::check_provider`] refuses the unvalidated one where it matters.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-/// Build a rustls `ServerConfig` from PEM certificate and key files.
-///
-/// The certificate is served through a `ReloadingCertifiedKey`, so a rotated
-/// cert/key on disk (in-place rewrite or an atomic symlink swap) is picked up
-/// automatically on the next handshake without restarting the process. The
-/// initial load is validated eagerly: an invalid cert/key path
-/// fails here rather than starting a server that cannot serve TLS.
-///
-/// When `client_ca_cert_path` is `Some`, the server requires clients to present
-/// a certificate signed by that CA (mutual TLS); an unauthenticated client is
-/// rejected at the handshake. When `None`, client certificates are not
-/// requested.
-pub fn server_tls_config(
-    cert_path: &Path,
-    key_path: &Path,
-    client_ca_cert_path: Option<&Path>,
-) -> Result<ServerConfig> {
-    let resolver = Arc::new(ReloadingCertifiedKey::new(cert_path, key_path)?);
+/// Load a DER private key into a signing key from the same module as [`crypto_provider`].
+/// The DER may be borrowed, so a caller can keep key bytes in a zeroizing buffer.
+pub fn load_signing_key(key: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>> {
+    rustls::crypto::aws_lc_rs::sign::any_supported_type(key).context("loading TLS private key")
+}
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+static TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+static TLS12_AND_TLS13: &[&SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// Process-level TLS policy from `DYN_FIPS_MODE` and `DYN_CONFIDENTIAL_MODE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TlsPolicy {
+    /// FIPS 140-3: TLS 1.3 only, and the provider must be a validated module.
+    pub fips_mode: bool,
+    /// Confidential (TEE) mode: TLS 1.3 only.
+    pub confidential_mode: bool,
+    /// Let `fips_mode` run on an unvalidated provider (`DYN_FIPS_ALLOW_UNVALIDATED_DEV`).
+    pub allow_unvalidated_dev: bool,
+}
+
+impl TlsPolicy {
+    pub fn from_env() -> Self {
+        use crate::config::env_is_truthy;
+        use crate::config::environment_names::{confidential, fips};
+        Self {
+            fips_mode: env_is_truthy(fips::DYN_FIPS_MODE),
+            confidential_mode: env_is_truthy(confidential::DYN_CONFIDENTIAL_MODE),
+            allow_unvalidated_dev: cfg!(test)
+                || env_is_truthy(fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV),
+        }
+    }
+
+    /// True when only TLS 1.3 may be negotiated.
+    pub fn tls13_only(&self) -> bool {
+        self.fips_mode || self.confidential_mode
+    }
+
+    /// The protocol versions a config built under this policy offers.
+    pub fn protocol_versions(&self) -> &'static [&'static SupportedProtocolVersion] {
+        if self.tls13_only() {
+            TLS13_ONLY
+        } else {
+            TLS12_AND_TLS13
+        }
+    }
+
+    /// Fail closed when FIPS is required but `provider` is not a validated module.
+    ///
+    /// A `fips` build always requires a validated provider. Otherwise
+    /// `DYN_FIPS_MODE` requires one unless `DYN_FIPS_ALLOW_UNVALIDATED_DEV` is set.
+    pub fn check_provider(&self, provider: &CryptoProvider) -> Result<()> {
+        self.check_dev_override(cfg!(test))?;
+        Self::check_provider_fips(
+            provider.fips(),
+            cfg!(feature = "fips"),
+            self.fips_mode,
+            self.allow_unvalidated_dev,
+        )
+    }
+
+    /// Refuse the unvalidated-provider development override in confidential mode.
+    /// Only a test build (`test_build`) may combine the two.
+    fn check_dev_override(&self, test_build: bool) -> Result<()> {
+        use crate::config::environment_names::{confidential, fips};
+        if self.confidential_mode && self.allow_unvalidated_dev && !test_build {
+            anyhow::bail!(
+                "{} is refused when {} is set; confidential mode needs a validated crypto module",
+                fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV,
+                confidential::DYN_CONFIDENTIAL_MODE,
+            );
+        }
+        Ok(())
+    }
+
+    fn check_provider_fips(
+        provider_is_fips: bool,
+        fips_build: bool,
+        fips_mode: bool,
+        allow_unvalidated_dev: bool,
+    ) -> Result<()> {
+        use crate::config::environment_names::fips;
+        if provider_is_fips {
+            return Ok(());
+        }
+        if fips_build {
+            anyhow::bail!(
+                "this binary was built with the `fips` feature but its TLS crypto provider is \
+                 not a FIPS 140-3 validated module; refusing to build a TLS config"
+            );
+        }
+        if !fips_mode {
+            return Ok(());
+        }
+        if allow_unvalidated_dev {
+            tracing::warn!(
+                fips_var = fips::DYN_FIPS_MODE,
+                dev_var = fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV,
+                "FIPS mode is on but the TLS crypto provider is not a validated module; \
+                 development override is active"
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{} is set but this binary has no FIPS 140-3 validated crypto module; rebuild with \
+             the `fips` feature (set {} only for development)",
+            fips::DYN_FIPS_MODE,
+            fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV,
+        )
+    }
+}
+
+/// Where a server config gets its certificate.
+pub enum ServerCertSource<'a> {
+    /// PEM files on disk, reloaded when their contents change.
+    Files {
+        cert_path: &'a Path,
+        key_path: &'a Path,
+    },
+    /// An in-memory resolver, for example an ephemeral TEE identity that never touches disk.
+    Resolver(Arc<dyn ResolvesServerCert>),
+}
+
+/// Inputs for [`server_tls_config_with_options`].
+pub struct ServerTlsOptions<'a> {
+    pub cert_source: ServerCertSource<'a>,
+    /// When `Some`, clients must present a certificate signed by this CA (mTLS).
+    pub client_ca_cert_path: Option<&'a Path>,
+    pub policy: TlsPolicy,
+}
+
+/// Build a rustls `ServerConfig` from a certificate source, an optional client
+/// CA, and an explicit [`TlsPolicy`]. The policy sets the protocol floor (TLS 1.3
+/// only in FIPS or confidential mode) and fails closed on an unvalidated provider.
+pub fn server_tls_config_with_options(options: ServerTlsOptions<'_>) -> Result<ServerConfig> {
+    let provider = crypto_provider();
+    options.policy.check_provider(&provider)?;
+
+    let resolver: Arc<dyn ResolvesServerCert> = match options.cert_source {
+        ServerCertSource::Files {
+            cert_path,
+            key_path,
+        } => Arc::new(ReloadingCertifiedKey::new(cert_path, key_path)?),
+        ServerCertSource::Resolver(resolver) => resolver,
+    };
+
     let builder = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(options.policy.protocol_versions())
         .context("configuring TLS protocol versions")?;
 
-    let config = if let Some(ca_path) = client_ca_cert_path {
+    let config = if let Some(ca_path) = options.client_ca_cert_path {
         let ca_pem = std::fs::read(ca_path)
             .with_context(|| format!("reading client CA cert: {}", ca_path.display()))?;
         let ca_certs = certs(&mut ca_pem.as_slice())
@@ -89,6 +218,45 @@ pub fn server_tls_config(
     Ok(config)
 }
 
+/// TLS handshake timeout, configurable via `DYN_TCP_TLS_HANDSHAKE_TIMEOUT_SECS` (default: 3s).
+pub fn handshake_timeout() -> std::time::Duration {
+    use crate::config::environment_names::tcp_response_stream::tls as env;
+    let secs = std::env::var(env::DYN_TCP_TLS_HANDSHAKE_TIMEOUT_SECS)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(3);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Build a rustls `ServerConfig` from PEM certificate and key files.
+///
+/// The certificate is served through a `ReloadingCertifiedKey`, so a rotated
+/// cert/key on disk (in-place rewrite or an atomic symlink swap) is picked up
+/// automatically on the next handshake without restarting the process. The
+/// initial load is validated eagerly: an invalid cert/key path
+/// fails here rather than starting a server that cannot serve TLS.
+///
+/// When `client_ca_cert_path` is `Some`, the server requires clients to present
+/// a certificate signed by that CA (mutual TLS); an unauthenticated client is
+/// rejected at the handshake. When `None`, client certificates are not
+/// requested.
+///
+/// The [`TlsPolicy`] comes from the environment (see [`TlsPolicy::from_env`]).
+pub fn server_tls_config(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_cert_path: Option<&Path>,
+) -> Result<ServerConfig> {
+    server_tls_config_with_options(ServerTlsOptions {
+        cert_source: ServerCertSource::Files {
+            cert_path,
+            key_path,
+        },
+        client_ca_cert_path,
+        policy: TlsPolicy::from_env(),
+    })
+}
+
 /// Build a server `ServerConfig` for a TCP plane from optional cert/key/client-CA
 /// paths, with the validation and misconfiguration diagnostics shared by the
 /// request-plane and response-stream servers. `plane` labels the log lines
@@ -97,17 +265,38 @@ pub fn server_tls_config(
 /// Returns `Ok(None)` for the plaintext case and fails closed on partial or
 /// invalid configuration (cert without key, a client CA without a server
 /// cert/key). When a client CA is supplied, the resulting config enforces mTLS.
+///
+/// The [`TlsPolicy`] comes from the environment (see [`TlsPolicy::from_env`]).
 pub fn server_tls_acceptor_config(
     plane: &str,
     cert: Option<&Path>,
     key: Option<&Path>,
     client_ca: Option<&Path>,
 ) -> Result<Option<ServerConfig>> {
+    server_tls_acceptor_config_with_policy(plane, cert, key, client_ca, TlsPolicy::from_env())
+}
+
+/// [`server_tls_acceptor_config`] with an explicit [`TlsPolicy`]. In FIPS or
+/// confidential mode there is no plaintext case: a missing cert/key is an error.
+pub fn server_tls_acceptor_config_with_policy(
+    plane: &str,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    client_ca: Option<&Path>,
+    policy: TlsPolicy,
+) -> Result<Option<ServerConfig>> {
     use crate::config::environment_names::tcp_response_stream::tls as env;
     match (cert, key) {
-        (Some(cert), Some(key)) => {
-            let config = server_tls_config(cert, key, client_ca)
-                .with_context(|| format!("building {plane} TLS config from cert/key/client CA"))?;
+        (Some(cert_path), Some(key_path)) => {
+            let config = server_tls_config_with_options(ServerTlsOptions {
+                cert_source: ServerCertSource::Files {
+                    cert_path,
+                    key_path,
+                },
+                client_ca_cert_path: client_ca,
+                policy,
+            })
+            .with_context(|| format!("building {plane} TLS config from cert/key/client CA"))?;
             if client_ca.is_some() {
                 tracing::info!(
                     plane,
@@ -156,6 +345,11 @@ pub fn server_tls_acceptor_config(
             env::DYN_TCP_TLS_CERT_PATH,
             env::DYN_TCP_TLS_KEY_PATH,
         ),
+        (None, None) if policy.tls13_only() => anyhow::bail!(
+            "{plane} would serve plaintext, which FIPS/confidential mode forbids; set {} and {}",
+            env::DYN_TCP_TLS_CERT_PATH,
+            env::DYN_TCP_TLS_KEY_PATH,
+        ),
         (None, None) => {
             let client_trust_set = std::env::var(env::DYN_TCP_TLS_CA_CERT_PATH).is_ok()
                 || crate::config::env_is_truthy(env::DYN_TCP_TLS_INSECURE);
@@ -181,22 +375,47 @@ pub fn server_tls_acceptor_config(
 ///   presents this certificate to the server (mutual TLS). The identity is
 ///   served through a `ReloadingCertifiedKey`, so a rotated client cert/key on
 ///   disk is picked up without a process restart. Both must be set together.
+///
+/// The [`TlsPolicy`] comes from the environment (see [`TlsPolicy::from_env`]).
 pub fn client_tls_config(
     ca_cert_path: Option<&Path>,
     insecure: bool,
     client_cert_path: Option<&Path>,
     client_key_path: Option<&Path>,
 ) -> Result<ClientConfig> {
+    client_tls_config_with_policy(
+        ca_cert_path,
+        insecure,
+        client_cert_path,
+        client_key_path,
+        TlsPolicy::from_env(),
+    )
+}
+
+/// [`client_tls_config`] with an explicit [`TlsPolicy`].
+pub fn client_tls_config_with_policy(
+    ca_cert_path: Option<&Path>,
+    insecure: bool,
+    client_cert_path: Option<&Path>,
+    client_key_path: Option<&Path>,
+    policy: TlsPolicy,
+) -> Result<ClientConfig> {
     if client_cert_path.is_some() != client_key_path.is_some() {
         anyhow::bail!("client cert and key paths must both be set or both be unset");
     }
+    if insecure && policy.tls13_only() {
+        anyhow::bail!(
+            "insecure TLS certificate verification is forbidden under FIPS/confidential mode"
+        );
+    }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
+    policy.check_provider(&provider)?;
 
     if insecure {
         tracing::info!("TLS: certificate verification disabled (insecure mode)");
         let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(policy.protocol_versions())
             .context("configuring TLS protocol versions")?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier));
@@ -235,7 +454,7 @@ pub fn client_tls_config(
     // are not relevant.
 
     let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(policy.protocol_versions())
         .context("configuring TLS protocol versions")?
         .with_root_certificates(root_store);
     let config = match (client_cert_path, client_key_path) {
@@ -263,8 +482,7 @@ fn load_certified_key(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey> {
     let key = private_key(&mut key_reader)
         .context("parsing private key PEM")?
         .context("no private key found in PEM")?;
-    let signing_key =
-        rustls::crypto::ring::sign::any_supported_type(&key).context("loading TLS private key")?;
+    let signing_key = load_signing_key(&key)?;
 
     let certified_key = CertifiedKey::new(cert_chain, signing_key);
     certified_key
@@ -596,7 +814,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -804,5 +1022,284 @@ mod tests {
             .to_string()
             .contains("reading CA cert")
         );
+    }
+
+    /// Drive one in-memory handshake; returns the negotiated protocol version.
+    fn handshake(
+        server: ServerConfig,
+        client: ClientConfig,
+    ) -> std::result::Result<rustls::ProtocolVersion, rustls::Error> {
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        for _ in 0..16 {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut buf = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(client.protocol_version().unwrap());
+            }
+        }
+        panic!("handshake did not complete");
+    }
+
+    #[derive(Debug)]
+    struct InMemoryResolver(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for InMemoryResolver {
+        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn in_memory_resolver() -> (Arc<dyn ResolvesServerCert>, NamedTempFile) {
+        let (cert_pem, key_pem) = test_certs::self_signed_pem();
+        let key = Arc::new(load_certified_key(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap());
+        let mut ca = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca, cert_pem.as_bytes()).unwrap();
+        (Arc::new(InMemoryResolver(key)), ca)
+    }
+
+    fn tls12_only_client(ca: &Path) -> ClientConfig {
+        let ca_pem = std::fs::read(ca).unwrap();
+        let mut roots = RootCertStore::empty();
+        for cert in certs(&mut ca_pem.as_slice()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    const CONFIDENTIAL: TlsPolicy = TlsPolicy {
+        fips_mode: false,
+        confidential_mode: true,
+        allow_unvalidated_dev: false,
+    };
+    const FIPS_DEV: TlsPolicy = TlsPolicy {
+        fips_mode: true,
+        confidential_mode: false,
+        allow_unvalidated_dev: true,
+    };
+
+    #[test]
+    fn tls_policy_versions() {
+        assert!(!TlsPolicy::default().tls13_only());
+        assert_eq!(TlsPolicy::default().protocol_versions().len(), 2);
+        for policy in [CONFIDENTIAL, FIPS_DEV] {
+            assert!(policy.tls13_only());
+            let versions = policy.protocol_versions();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions[0].version, rustls::ProtocolVersion::TLSv1_3);
+        }
+    }
+
+    #[test]
+    fn tls_policy_fips_provider_check_fails_closed() {
+        // (provider_is_fips, fips_build, fips_mode, allow_dev) -> ok?
+        let cases = [
+            ((true, true, true, false), true),
+            ((true, false, true, false), true),
+            ((false, false, false, false), true),
+            ((false, false, true, true), true),
+            ((false, false, true, false), false),
+            ((false, true, false, false), false),
+            ((false, true, true, true), false),
+        ];
+        for ((provider_is_fips, fips_build, fips_mode, allow_dev), ok) in cases {
+            let result =
+                TlsPolicy::check_provider_fips(provider_is_fips, fips_build, fips_mode, allow_dev);
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "provider_is_fips={provider_is_fips} fips_build={fips_build} \
+                 fips_mode={fips_mode} allow_dev={allow_dev}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fips_mode_without_dev_override_refuses_server_and_client_configs() {
+        if cfg!(feature = "fips") || crypto_provider().fips() {
+            return;
+        }
+        let strict = TlsPolicy {
+            fips_mode: true,
+            confidential_mode: false,
+            allow_unvalidated_dev: false,
+        };
+        let (cert, key) = test_certs::self_signed_pair();
+        let err = server_tls_config_with_options(ServerTlsOptions {
+            cert_source: ServerCertSource::Files {
+                cert_path: cert.path(),
+                key_path: key.path(),
+            },
+            client_ca_cert_path: None,
+            policy: strict,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("DYN_FIPS_MODE"), "{err}");
+        assert!(
+            client_tls_config_with_policy(Some(cert.path()), false, None, None, strict).is_err()
+        );
+    }
+
+    #[test]
+    fn in_memory_resolver_serves_tls13() {
+        let (resolver, ca) = in_memory_resolver();
+        let server = server_tls_config_with_options(ServerTlsOptions {
+            cert_source: ServerCertSource::Resolver(resolver),
+            client_ca_cert_path: None,
+            policy: CONFIDENTIAL,
+        })
+        .unwrap();
+        let client =
+            client_tls_config_with_policy(Some(ca.path()), false, None, None, TlsPolicy::default())
+                .unwrap();
+        assert_eq!(
+            handshake(server, client).unwrap(),
+            rustls::ProtocolVersion::TLSv1_3
+        );
+    }
+
+    #[test]
+    fn confidential_and_fips_policies_reject_tls12_clients() {
+        for policy in [CONFIDENTIAL, FIPS_DEV] {
+            let (resolver, ca) = in_memory_resolver();
+            let server = server_tls_config_with_options(ServerTlsOptions {
+                cert_source: ServerCertSource::Resolver(resolver),
+                client_ca_cert_path: None,
+                policy,
+            })
+            .unwrap();
+            assert!(
+                handshake(server, tls12_only_client(ca.path())).is_err(),
+                "{policy:?} accepted a TLS 1.2 client"
+            );
+        }
+    }
+
+    #[test]
+    fn default_policy_still_accepts_tls12_clients() {
+        let (resolver, ca) = in_memory_resolver();
+        let server = server_tls_config_with_options(ServerTlsOptions {
+            cert_source: ServerCertSource::Resolver(resolver),
+            client_ca_cert_path: None,
+            policy: TlsPolicy::default(),
+        })
+        .unwrap();
+        assert_eq!(
+            handshake(server, tls12_only_client(ca.path())).unwrap(),
+            rustls::ProtocolVersion::TLSv1_2
+        );
+    }
+
+    #[test]
+    fn confidential_client_policy_offers_only_tls13() {
+        let (cert, _key) = test_certs::self_signed_pair();
+        let client =
+            client_tls_config_with_policy(Some(cert.path()), false, None, None, CONFIDENTIAL)
+                .unwrap();
+        let (resolver, _ca) = in_memory_resolver();
+        let tls12_server = ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        assert!(handshake(tls12_server, client).is_err());
+    }
+
+    #[test]
+    fn protected_policies_refuse_insecure_client_verification() {
+        for policy in [CONFIDENTIAL, FIPS_DEV] {
+            let err = client_tls_config_with_policy(None, true, None, None, policy).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("insecure TLS certificate verification is forbidden"),
+                "{policy:?}: {err}"
+            );
+        }
+        assert!(
+            client_tls_config_with_policy(None, true, None, None, TlsPolicy::default()).is_ok()
+        );
+    }
+
+    #[test]
+    fn protected_policies_refuse_a_plaintext_acceptor() {
+        for policy in [CONFIDENTIAL, FIPS_DEV] {
+            let err =
+                server_tls_acceptor_config_with_policy("test plane", None, None, None, policy)
+                    .unwrap_err();
+            assert!(err.to_string().contains("plaintext"), "{policy:?}: {err}");
+
+            let (cert, key) = test_certs::self_signed_pair();
+            let config = server_tls_acceptor_config_with_policy(
+                "test plane",
+                Some(cert.path()),
+                Some(key.path()),
+                None,
+                policy,
+            )
+            .unwrap();
+            assert!(config.is_some(), "{policy:?}");
+        }
+        assert!(
+            server_tls_acceptor_config_with_policy(
+                "test plane",
+                None,
+                None,
+                None,
+                TlsPolicy::default()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn protected_acceptor_serves_only_tls13() {
+        let (cert, key) = test_certs::self_signed_pair();
+        let server = server_tls_acceptor_config_with_policy(
+            "test plane",
+            Some(cert.path()),
+            Some(key.path()),
+            None,
+            CONFIDENTIAL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(handshake(server, tls12_only_client(cert.path())).is_err());
+    }
+
+    #[test]
+    fn confidential_mode_refuses_the_unvalidated_dev_override() {
+        let dev_in_confidential = TlsPolicy {
+            fips_mode: true,
+            confidential_mode: true,
+            allow_unvalidated_dev: true,
+        };
+        let err = dev_in_confidential.check_dev_override(false).unwrap_err();
+        assert!(
+            err.to_string().contains("DYN_FIPS_ALLOW_UNVALIDATED_DEV"),
+            "{err}"
+        );
+        assert!(dev_in_confidential.check_dev_override(true).is_ok());
+        assert!(FIPS_DEV.check_dev_override(false).is_ok());
+        assert!(CONFIDENTIAL.check_dev_override(false).is_ok());
     }
 }

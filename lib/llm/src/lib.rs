@@ -10,6 +10,7 @@ pub mod admission_gate;
 pub mod backend;
 mod chat_input;
 pub mod common;
+pub mod confidential;
 mod direct_zmq_fan_in;
 mod direct_zmq_sub_pool;
 pub mod discovery;
