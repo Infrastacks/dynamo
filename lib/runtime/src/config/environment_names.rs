@@ -1142,6 +1142,69 @@ pub mod confidential {
     /// Shared key (64 hex chars, 32 bytes) that verifies the `x-infrastacks-org-sig`
     /// HMAC-SHA256 over `x-infrastacks-org-id`. Unset means no tenant header is trusted.
     pub const DYN_CONFIDENTIAL_TENANT_HMAC_KEY: &str = "DYN_CONFIDENTIAL_TENANT_HMAC_KEY";
+
+    /// Authoritative cluster ID (`^[A-Za-z0-9_-]{1,64}$`), bound into Enclave Binding v3/v4.
+    pub const DYN_CONFIDENTIAL_CLUSTER_ID: &str = "DYN_CONFIDENTIAL_CLUSTER_ID";
+
+    /// Authoritative deployment (environment) ID (`^[A-Za-z0-9_-]{1,64}$`).
+    pub const DYN_CONFIDENTIAL_DEPLOYMENT_ID: &str = "DYN_CONFIDENTIAL_DEPLOYMENT_ID";
+
+    /// Permit Direct TLS plaintext inference requests. Default `false`: every
+    /// confidential inference request must be HPKE-sealed.
+    pub const DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS: &str = "DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS";
+
+    /// Adapter weights must be unsealed through attested key release.
+    pub const DYN_CONFIDENTIAL_REQUIRE_AKR: &str = "DYN_CONFIDENTIAL_REQUIRE_AKR";
+
+    /// Generate an X-Wing (ML-KEM-768 + X25519) HPKE key and accept only X-Wing requests.
+    pub const DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE: &str = "DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE";
+
+    /// Generate an ECDSA P-256 receipt key and sign a receipt for every inference response.
+    pub const DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS: &str =
+        "DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS";
+
+    /// Generate an ML-DSA-65 receipt key and sign hybrid `ES256+ML-DSA-65` receipts.
+    /// Requires `DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS=true`.
+    pub const DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS: &str = "DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS";
+
+    /// Evaluate requests and responses with the loopback in-enclave guardrail sidecar.
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_ENABLED: &str = "DYN_CONFIDENTIAL_GUARDRAIL_ENABLED";
+
+    /// Guardrail model ID (`<org>/<model>`).
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_MODEL: &str = "DYN_CONFIDENTIAL_GUARDRAIL_MODEL";
+
+    /// Guardrail sidecar image digest (`sha256:<64 hex chars>`, non-zero).
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST: &str =
+        "DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST";
+
+    /// Guardrail model manifest SHA-256 (64 hex chars, non-zero).
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256: &str =
+        "DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256";
+
+    /// Guardrail mode: `enforce` or `audit`.
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_MODE: &str = "DYN_CONFIDENTIAL_GUARDRAIL_MODE";
+
+    /// Guardrail failure policy. Only `fail_closed` is accepted.
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY: &str =
+        "DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY";
+
+    /// Guardrail sidecar endpoint: `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
+    /// Default `http://127.0.0.1:8085`.
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT: &str = "DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT";
+
+    /// Guardrail sidecar timeout in milliseconds (`100..=30000`, default `5000`).
+    pub const DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS: &str = "DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS";
+
+    /// Every `DYN_CONFIDENTIAL_GUARDRAIL_*` variable except the enable switch.
+    pub const GUARDRAIL_SETTINGS: &[&str] = &[
+        DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+        DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+        DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+        DYN_CONFIDENTIAL_GUARDRAIL_MODE,
+        DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY,
+        DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT,
+        DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS,
+    ];
 }
 
 /// Testing environment variables
@@ -1404,6 +1467,21 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
             confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
+            confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
+            confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,
+            confidential::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_AKR,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_ENABLED,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MODE,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS,
             // Testing
             testing::DYN_QUEUED_UP_PROCESSING,
             testing::DYN_SOAK_RUN_DURATION,
@@ -1451,6 +1529,21 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
             confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
+            confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
+            confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,
+            confidential::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_AKR,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_ENABLED,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_MODE,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT,
+            confidential::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS,
         ] {
             assert!(var.starts_with("DYN_CONFIDENTIAL_"), "{var}");
         }

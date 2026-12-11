@@ -13,11 +13,22 @@
 //!   that identity to fresh hardware evidence;
 //! - logs no prompt, response, or error-body content;
 //! - replaces any client-chosen `cache_salt` with a server-derived salt: a
-//!   tenant salt for a signed tenant header, otherwise a fresh random salt.
+//!   tenant salt for a signed tenant header, otherwise a fresh random salt;
+//! - opens RFC 9180 HPKE relay envelopes ([`hpke`], [`padding`]), runs the
+//!   in-enclave guardrail sidecar ([`enclave_guardrail`]), signs metadata-only
+//!   receipts ([`receipts`]), and serves only the five inference routes through
+//!   [`middleware`].
 
 pub mod attestation;
+pub mod enclave_guardrail;
 pub mod guardrails;
+pub mod hpke;
 pub mod identity;
+pub mod middleware;
+pub mod padding;
+pub mod receipts;
+#[cfg(test)]
+mod test_vectors;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,11 +47,19 @@ pub use attestation::{
     LinuxHardwareAttestationProvider, UnavailableGpuEvidence, attestation_route_set,
     build_attestation_bundle, collect_evidence,
 };
+pub use enclave_guardrail::{BufferBudget, GuardrailClient, InferenceRoute};
 pub use guardrails::{
-    ConfidentialConfig, ConfidentialPolicy, ConfidentialRuntimeFlags, CpuTee, DisaggregationMode,
+    ConfidentialConfig, ConfidentialFeatureConfig, ConfidentialFeatures, ConfidentialPolicy,
+    ConfidentialRuntimeFlags, CpuTee, DisaggregationMode, GuardrailMode, GuardrailPolicy,
     HardwareMode, KvOffloadMode, validate_confidential_startup,
+    validate_confidential_startup_with_features,
 };
-pub use identity::{EnclaveIdentity, compute_enclave_binding, compute_report_data_hash};
+pub use hpke::ReplayGuard;
+pub use identity::{
+    EnclaveIdentity, IdentityOptions, compute_enclave_binding, compute_enclave_binding_versioned,
+    compute_report_data_hash,
+};
+pub use middleware::confidential_middleware;
 
 use crate::protocols::common::extensions::{NvExt, enforce_confidential_cache_salt};
 
@@ -153,6 +172,9 @@ pub struct ConfidentialState {
     provider: Arc<dyn AttestationProvider>,
     attestation_permits: Arc<Semaphore>,
     tenant_hmac_key: Option<aws_lc_rs::hmac::Key>,
+    replay_guard: ReplayGuard,
+    guardrail: Option<GuardrailClient>,
+    buffer_budget: Arc<BufferBudget>,
 }
 
 impl std::fmt::Debug for ConfidentialState {
@@ -165,24 +187,44 @@ impl std::fmt::Debug for ConfidentialState {
                 "tenant_hmac_key_configured",
                 &self.tenant_hmac_key.is_some(),
             )
+            .field("guardrail_configured", &self.guardrail.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl ConfidentialState {
+    /// Build the state. Panics only if the loopback guardrail HTTP client
+    /// cannot be built; [`Self::try_new`] returns that error instead.
     pub fn new(
         policy: ConfidentialPolicy,
         identity: EnclaveIdentity,
         provider: Arc<dyn AttestationProvider>,
     ) -> Self {
+        Self::try_new(policy, identity, provider).expect("building the guardrail sidecar client")
+    }
+
+    pub fn try_new(
+        policy: ConfidentialPolicy,
+        identity: EnclaveIdentity,
+        provider: Arc<dyn AttestationProvider>,
+    ) -> anyhow::Result<Self> {
         enable_content_log_redaction();
-        Self {
+        let guardrail = policy
+            .features
+            .guardrail
+            .as_ref()
+            .map(GuardrailClient::new)
+            .transpose()?;
+        Ok(Self {
             policy,
             identity,
             provider,
             attestation_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTATIONS)),
             tenant_hmac_key: None,
-        }
+            replay_guard: ReplayGuard::default(),
+            guardrail,
+            buffer_budget: Arc::new(BufferBudget::default()),
+        })
     }
 
     /// Trust [`TENANT_ID_HEADER`] when [`TENANT_SIGNATURE_HEADER`] verifies under `key`.
@@ -201,7 +243,9 @@ impl ConfidentialState {
             return Ok(None);
         }
         let flags = ConfidentialRuntimeFlags::from_env(external_tls_enabled);
-        let Some(policy) = validate_confidential_startup(&config, &flags)? else {
+        let features = ConfidentialFeatureConfig::from_env();
+        let Some(policy) = validate_confidential_startup_with_features(&config, &features, &flags)?
+        else {
             return Ok(None);
         };
         let provider = attestation::provider_for(&policy, &flags)?;
@@ -216,17 +260,29 @@ impl ConfidentialState {
             }
             Err(_) => None,
         };
-        let identity =
-            EnclaveIdentity::generate(&policy.model_manifest_sha256, &policy.image_digest)?;
+        let identity = EnclaveIdentity::generate_for_policy(&policy)?;
+        let features = &policy.features;
+        if features.deployment_id.is_none() {
+            tracing::warn!(
+                "{} is not set; HPKE relay requests will be refused with 503",
+                env::DYN_CONFIDENTIAL_DEPLOYMENT_ID
+            );
+        }
         tracing::info!(
             hardware_mode = policy.hardware_mode.as_str(),
             fips_requested = policy.fips_mode,
             fips_validated = dynamo_runtime::tls_utils::crypto_provider().fips(),
             tenant_hmac_key_configured = tenant_hmac_key.is_some(),
             tls_spki_sha256 = %identity.tls_spki_sha256_hex(),
+            enclave_binding = identity.binding_hex(),
+            allow_direct_tls = features.allow_direct_tls,
+            require_pq_hpke = features.require_pq_hpke,
+            signed_receipts = features.require_signed_receipts,
+            pq_receipts = features.require_pq_receipts,
+            guardrail_mode = features.guardrail.as_ref().map(|g| g.mode.as_str()),
             "confidential mode active"
         );
-        let mut state = Self::new(policy, identity, provider);
+        let mut state = Self::try_new(policy, identity, provider)?;
         state.tenant_hmac_key = tenant_hmac_key;
         Ok(Some(Arc::new(state)))
     }
@@ -241,6 +297,26 @@ impl ConfidentialState {
 
     pub fn provider(&self) -> &Arc<dyn AttestationProvider> {
         &self.provider
+    }
+
+    /// The per-replica HPKE replay cache.
+    pub fn replay_guard(&self) -> &ReplayGuard {
+        &self.replay_guard
+    }
+
+    /// The loopback guardrail sidecar client, when guardrails are enabled.
+    pub fn guardrail(&self) -> Option<&GuardrailClient> {
+        self.guardrail.as_ref()
+    }
+
+    /// The process-wide budget for output held back for guardrail evaluation.
+    pub fn buffer_budget(&self) -> &Arc<BufferBudget> {
+        &self.buffer_budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_buffer_budget(&mut self, budget: Arc<BufferBudget>) {
+        self.buffer_budget = budget;
     }
 
     /// Permits for concurrent evidence collection ([`MAX_CONCURRENT_ATTESTATIONS`]).
@@ -285,6 +361,7 @@ pub(crate) mod test_support {
             kv_offload_mode: KvOffloadMode::Disabled,
             disaggregation_mode: DisaggregationMode::Aggregated,
             lora_manifest_digests: Vec::new(),
+            features: ConfidentialFeatures::default(),
         }
     }
 

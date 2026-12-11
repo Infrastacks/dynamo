@@ -3,7 +3,9 @@
 
 //! Fail-closed startup policy for confidential mode.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::time::Duration;
 
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::{
@@ -197,6 +199,144 @@ fn internal_transport_tls_from_env() -> bool {
     tcp_tls && nats_tls
 }
 
+/// Raw relay, receipt, and guardrail settings, read from the environment.
+#[derive(Debug, Clone, Default)]
+pub struct ConfidentialFeatureConfig {
+    pub cluster_id: Option<String>,
+    pub deployment_id: Option<String>,
+    pub allow_direct_tls: bool,
+    pub require_akr: bool,
+    pub require_pq_hpke: bool,
+    pub require_signed_receipts: bool,
+    pub require_pq_receipts: bool,
+    pub guardrail_enabled: bool,
+    pub guardrail_model: Option<String>,
+    pub guardrail_image_digest: Option<String>,
+    pub guardrail_manifest_sha256: Option<String>,
+    pub guardrail_mode: Option<String>,
+    pub guardrail_failure_policy: Option<String>,
+    pub guardrail_endpoint: Option<String>,
+    pub guardrail_timeout_ms: Option<String>,
+}
+
+impl ConfidentialFeatureConfig {
+    pub fn from_env() -> Self {
+        Self {
+            cluster_id: env_string(env::DYN_CONFIDENTIAL_CLUSTER_ID),
+            deployment_id: env_string(env::DYN_CONFIDENTIAL_DEPLOYMENT_ID),
+            allow_direct_tls: env_is_truthy(env::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS),
+            require_akr: env_is_truthy(env::DYN_CONFIDENTIAL_REQUIRE_AKR),
+            require_pq_hpke: env_is_truthy(env::DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE),
+            require_signed_receipts: env_is_truthy(env::DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS),
+            require_pq_receipts: env_is_truthy(env::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS),
+            guardrail_enabled: env_is_truthy(env::DYN_CONFIDENTIAL_GUARDRAIL_ENABLED),
+            guardrail_model: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_MODEL),
+            guardrail_image_digest: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST),
+            guardrail_manifest_sha256: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256),
+            guardrail_mode: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_MODE),
+            guardrail_failure_policy: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY),
+            guardrail_endpoint: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT),
+            guardrail_timeout_ms: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS),
+        }
+    }
+
+    /// `(name, value)` of every `DYN_CONFIDENTIAL_GUARDRAIL_*` setting except the switch.
+    fn guardrail_settings(&self) -> [(&'static str, Option<&str>); 7] {
+        [
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+                self.guardrail_model.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+                self.guardrail_image_digest.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+                self.guardrail_manifest_sha256.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MODE,
+                self.guardrail_mode.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY,
+                self.guardrail_failure_policy.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT,
+                self.guardrail_endpoint.as_deref(),
+            ),
+            (
+                env::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS,
+                self.guardrail_timeout_ms.as_deref(),
+            ),
+        ]
+    }
+}
+
+/// In-enclave guardrail mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardrailMode {
+    /// Block on `block` or on any evaluation error.
+    Enforce,
+    /// Record `block` in the receipt and release; still block on any evaluation error.
+    Audit,
+}
+
+impl GuardrailMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Audit => "audit",
+        }
+    }
+}
+
+/// Default guardrail sidecar address.
+pub const DEFAULT_GUARDRAIL_ENDPOINT: &str = "http://127.0.0.1:8085";
+/// Default guardrail sidecar timeout.
+pub const DEFAULT_GUARDRAIL_TIMEOUT_MS: u64 = 5_000;
+/// Accepted guardrail sidecar timeout range.
+pub const GUARDRAIL_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 100..=30_000;
+
+/// The validated guardrail sidecar configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardrailPolicy {
+    pub model: String,
+    pub image_digest: [u8; 32],
+    pub manifest_sha256: [u8; 32],
+    pub mode: GuardrailMode,
+    pub endpoint: SocketAddr,
+    pub timeout: Duration,
+}
+
+impl GuardrailPolicy {
+    /// `sha256:<64 lowercase hex>`.
+    pub fn image_digest_string(&self) -> String {
+        format!("sha256:{}", hex_lower(&self.image_digest))
+    }
+
+    /// 64 lowercase hex characters.
+    pub fn manifest_hex(&self) -> String {
+        hex_lower(&self.manifest_sha256)
+    }
+}
+
+/// The validated relay, receipt, and guardrail policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfidentialFeatures {
+    pub cluster_id: Option<String>,
+    pub deployment_id: Option<String>,
+    pub allow_direct_tls: bool,
+    pub require_akr: bool,
+    pub require_pq_hpke: bool,
+    pub require_signed_receipts: bool,
+    pub require_pq_receipts: bool,
+    pub guardrail: Option<GuardrailPolicy>,
+}
+
 /// The validated confidential-mode policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfidentialPolicy {
@@ -208,6 +348,7 @@ pub struct ConfidentialPolicy {
     pub kv_offload_mode: KvOffloadMode,
     pub disaggregation_mode: DisaggregationMode,
     pub lora_manifest_digests: Vec<String>,
+    pub features: ConfidentialFeatures,
 }
 
 impl ConfidentialPolicy {
@@ -226,6 +367,280 @@ fn parse_hex_32(value: &str) -> Option<[u8; 32]> {
     decode_lower_hex_32(&value.to_ascii_lowercase())
 }
 
+/// `^[A-Za-z0-9_-]{1,64}$`.
+pub fn is_authoritative_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+pub fn is_guardrail_model_id(value: &str) -> bool {
+    let part = |p: &str| {
+        let bytes = p.as_bytes();
+        (1..=64).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match value.split_once('/') {
+        Some((org, model)) => part(org) && part(model),
+        None => false,
+    }
+}
+
+/// Parse `http://127.0.0.1:<port>` or `http://[::1]:<port>`: a literal loopback
+/// socket address, no hostname, userinfo, path, query, or fragment, port 1..=65535.
+pub fn parse_loopback_endpoint(value: &str) -> Option<SocketAddr> {
+    let rest = value.strip_prefix("http://")?;
+    let addr: SocketAddr = rest.parse().ok()?;
+    let literal_loopback = match addr.ip() {
+        IpAddr::V4(ip) => ip == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip == Ipv6Addr::LOCALHOST,
+    };
+    // Re-formatting rejects leading zeros, scope IDs, and other non-canonical spellings.
+    (literal_loopback && addr.port() != 0 && addr.to_string() == rest).then_some(addr)
+}
+
+/// A non-zero digest from `sha256:<64 hex>`.
+fn parse_image_digest(raw: &str) -> Option<[u8; 32]> {
+    raw.strip_prefix("sha256:")
+        .and_then(parse_hex_32)
+        .filter(|digest| digest != &[0u8; 32])
+}
+
+/// A non-zero digest from `<64 hex>`.
+fn parse_manifest_digest(raw: &str) -> Option<[u8; 32]> {
+    parse_hex_32(raw).filter(|digest| digest != &[0u8; 32])
+}
+
+/// Check the relay, receipt, and guardrail settings. Violations are appended.
+fn validate_features(
+    config: &ConfidentialFeatureConfig,
+    violations: &mut Vec<String>,
+) -> ConfidentialFeatures {
+    let mut id = |name: &str, value: &Option<String>| -> Option<String> {
+        let value = value.as_ref()?;
+        if is_authoritative_id(value) {
+            Some(value.clone())
+        } else {
+            violations.push(format!("{name} must match ^[A-Za-z0-9_-]{{1,64}}$"));
+            None
+        }
+    };
+    let cluster_id = id(env::DYN_CONFIDENTIAL_CLUSTER_ID, &config.cluster_id);
+    let deployment_id = id(env::DYN_CONFIDENTIAL_DEPLOYMENT_ID, &config.deployment_id);
+    // HPKE needs the deployment ID. Without it, Direct TLS is the only transport.
+    if config.deployment_id.is_none() && !config.allow_direct_tls {
+        violations.push(format!(
+            "{} is not set and {} is off: no inference transport is usable",
+            env::DYN_CONFIDENTIAL_DEPLOYMENT_ID,
+            env::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS
+        ));
+    }
+    let has_ids = config.cluster_id.is_some() && config.deployment_id.is_some();
+    if config.cluster_id.is_some() && config.deployment_id.is_none() {
+        violations.push(format!(
+            "{} is set without {}",
+            env::DYN_CONFIDENTIAL_CLUSTER_ID,
+            env::DYN_CONFIDENTIAL_DEPLOYMENT_ID
+        ));
+    }
+    let needs_ids = |feature: &str, violations: &mut Vec<String>| {
+        if !has_ids {
+            violations.push(format!(
+                "{feature} needs both {} and {}",
+                env::DYN_CONFIDENTIAL_CLUSTER_ID,
+                env::DYN_CONFIDENTIAL_DEPLOYMENT_ID
+            ));
+        }
+    };
+
+    if config.require_signed_receipts {
+        needs_ids(env::DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS, violations);
+    }
+    if config.require_pq_receipts {
+        needs_ids(env::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS, violations);
+        if !config.require_signed_receipts {
+            violations.push(format!(
+                "{} needs {}=true",
+                env::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS,
+                env::DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS
+            ));
+        }
+    }
+    if config.require_pq_hpke {
+        needs_ids(env::DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE, violations);
+        if config.allow_direct_tls {
+            violations.push(format!(
+                "{}=true contradicts {}=true",
+                env::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS,
+                env::DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE
+            ));
+        }
+    }
+
+    let guardrail = if config.guardrail_enabled {
+        needs_ids(env::DYN_CONFIDENTIAL_GUARDRAIL_ENABLED, violations);
+        validate_guardrail(config, violations)
+    } else {
+        let set: Vec<&str> = config
+            .guardrail_settings()
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|_| name))
+            .collect();
+        if !set.is_empty() {
+            violations.push(format!(
+                "{} is off but {} is set",
+                env::DYN_CONFIDENTIAL_GUARDRAIL_ENABLED,
+                set.join(", ")
+            ));
+        }
+        None
+    };
+
+    ConfidentialFeatures {
+        cluster_id,
+        deployment_id,
+        allow_direct_tls: config.allow_direct_tls,
+        require_akr: config.require_akr,
+        require_pq_hpke: config.require_pq_hpke,
+        require_signed_receipts: config.require_signed_receipts,
+        require_pq_receipts: config.require_pq_receipts,
+        guardrail,
+    }
+}
+
+fn validate_guardrail(
+    config: &ConfidentialFeatureConfig,
+    violations: &mut Vec<String>,
+) -> Option<GuardrailPolicy> {
+    let before = violations.len();
+    let mut require = |name: &str, value: &Option<String>| -> Option<String> {
+        if value.is_none() {
+            violations.push(format!("{name} is not set"));
+        }
+        value.clone()
+    };
+    let model = require(
+        env::DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+        &config.guardrail_model,
+    );
+    let image = require(
+        env::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+        &config.guardrail_image_digest,
+    );
+    let manifest = require(
+        env::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+        &config.guardrail_manifest_sha256,
+    );
+    let mode = require(env::DYN_CONFIDENTIAL_GUARDRAIL_MODE, &config.guardrail_mode);
+
+    let model = model.filter(|model| {
+        let ok = is_guardrail_model_id(model);
+        if !ok {
+            violations.push(format!(
+                "{} must be <org>/<model>",
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MODEL
+            ));
+        }
+        ok
+    });
+    let image_digest = image.and_then(|raw| {
+        let digest = parse_image_digest(&raw);
+        if digest.is_none() {
+            violations.push(format!(
+                "{} must be a non-zero sha256:<64 hex chars>",
+                env::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST
+            ));
+        }
+        digest
+    });
+    let manifest_sha256 = manifest.and_then(|raw| {
+        let digest = parse_manifest_digest(&raw);
+        if digest.is_none() {
+            violations.push(format!(
+                "{} must be a non-zero 64 hex chars",
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256
+            ));
+        }
+        digest
+    });
+    let mode = mode.and_then(|raw| match raw.as_str() {
+        "enforce" => Some(GuardrailMode::Enforce),
+        "audit" => Some(GuardrailMode::Audit),
+        _ => {
+            violations.push(format!(
+                "{} must be enforce or audit",
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MODE
+            ));
+            None
+        }
+    });
+    if let Some(policy) = config.guardrail_failure_policy.as_deref()
+        && policy != "fail_closed"
+    {
+        violations.push(format!(
+            "{} must be fail_closed",
+            env::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY
+        ));
+    }
+    let endpoint = parse_loopback_endpoint(
+        config
+            .guardrail_endpoint
+            .as_deref()
+            .unwrap_or(DEFAULT_GUARDRAIL_ENDPOINT),
+    );
+    if endpoint.is_none() {
+        violations.push(format!(
+            "{} must be http://127.0.0.1:<port> or http://[::1]:<port>",
+            env::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT
+        ));
+    }
+    let timeout_ms = match config.guardrail_timeout_ms.as_deref() {
+        None => Some(DEFAULT_GUARDRAIL_TIMEOUT_MS),
+        Some(raw) => raw
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| raw.parse::<u64>().ok())
+            .flatten()
+            .filter(|ms| GUARDRAIL_TIMEOUT_RANGE_MS.contains(ms)),
+    };
+    if timeout_ms.is_none() {
+        violations.push(format!(
+            "{} must be an integer in 100..=30000",
+            env::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS
+        ));
+    }
+    match (
+        model,
+        image_digest,
+        manifest_sha256,
+        mode,
+        endpoint,
+        timeout_ms,
+    ) {
+        (
+            Some(model),
+            Some(image_digest),
+            Some(manifest_sha256),
+            Some(mode),
+            Some(endpoint),
+            Some(timeout_ms),
+        ) if violations.len() == before => Some(GuardrailPolicy {
+            model,
+            image_digest,
+            manifest_sha256,
+            mode,
+            endpoint,
+            timeout: Duration::from_millis(timeout_ms),
+        }),
+        _ => None,
+    }
+}
+
 /// Check the confidential-mode startup policy.
 ///
 /// Returns `Ok(None)` when confidential mode is off. When it is on, every
@@ -234,16 +649,31 @@ pub fn validate_confidential_startup(
     config: &ConfidentialConfig,
     flags: &ConfidentialRuntimeFlags,
 ) -> anyhow::Result<Option<ConfidentialPolicy>> {
-    validate_startup(
+    validate_confidential_startup_with_features(
         config,
+        &ConfidentialFeatureConfig::default(),
+        flags,
+    )
+}
+
+/// [`validate_confidential_startup`] plus the relay, receipt, and guardrail settings.
+pub fn validate_confidential_startup_with_features(
+    config: &ConfidentialConfig,
+    features: &ConfidentialFeatureConfig,
+    flags: &ConfidentialRuntimeFlags,
+) -> anyhow::Result<Option<ConfidentialPolicy>> {
+    validate_startup_with_features(
+        config,
+        features,
         flags,
         cfg!(any(test, feature = "testing-confidential")),
     )
 }
 
 /// `test_build` permits the unvalidated FIPS development override.
-fn validate_startup(
+fn validate_startup_with_features(
     config: &ConfidentialConfig,
+    feature_config: &ConfidentialFeatureConfig,
     flags: &ConfidentialRuntimeFlags,
     test_build: bool,
 ) -> anyhow::Result<Option<ConfidentialPolicy>> {
@@ -251,6 +681,7 @@ fn validate_startup(
         return Ok(None);
     }
     let mut violations: Vec<String> = Vec::new();
+    let features = validate_features(feature_config, &mut violations);
 
     if config.fips_allow_unvalidated_dev && !test_build {
         violations.push(format!(
@@ -356,6 +787,13 @@ fn validate_startup(
 
     let image_digest = match config.image_digest.as_deref() {
         Some(raw) => match raw.strip_prefix("sha256:").and_then(parse_hex_32) {
+            Some(digest) if digest == [0u8; 32] => {
+                violations.push(format!(
+                    "{} must not be all zeros",
+                    env::DYN_CONFIDENTIAL_IMAGE_DIGEST
+                ));
+                None
+            }
             Some(digest) => Some(digest),
             None => {
                 violations.push(format!(
@@ -373,6 +811,13 @@ fn validate_startup(
 
     let model_manifest_sha256 = match config.model_manifest_sha256.as_deref() {
         Some(raw) => match parse_hex_32(raw) {
+            Some(digest) if digest == [0u8; 32] => {
+                violations.push(format!(
+                    "{} must not be all zeros",
+                    env::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256
+                ));
+                None
+            }
             Some(digest) => Some(digest),
             None => {
                 violations.push(format!(
@@ -412,6 +857,7 @@ fn validate_startup(
             kv_offload_mode,
             disaggregation_mode,
             lora_manifest_digests: Vec::new(),
+            features,
         })),
         _ => anyhow::bail!(
             "{} is set but confidential startup checks failed:\n  - {}",
@@ -450,11 +896,313 @@ mod tests {
         }
     }
 
+    /// Phase 1 checks start with an explicit deployment ID, so a usable
+    /// inference transport exists and each test isolates its own violation.
+    fn phase1_features() -> ConfidentialFeatureConfig {
+        ConfidentialFeatureConfig {
+            deployment_id: Some("env_1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn startup(
+        config: &ConfidentialConfig,
+        flags: &ConfidentialRuntimeFlags,
+    ) -> anyhow::Result<Option<ConfidentialPolicy>> {
+        validate_confidential_startup_with_features(config, &phase1_features(), flags)
+    }
+
     fn refused(config: &ConfidentialConfig, flags: &ConfidentialRuntimeFlags, needle: &str) {
-        let error = validate_confidential_startup(config, flags)
+        let error = startup(config, flags)
             .expect_err("startup should be refused")
             .to_string();
         assert!(error.contains(needle), "{needle:?} not in: {error}");
+    }
+
+    fn ids() -> ConfidentialFeatureConfig {
+        ConfidentialFeatureConfig {
+            cluster_id: Some("cls_1".into()),
+            deployment_id: Some("env_1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn good_guardrail() -> ConfidentialFeatureConfig {
+        ConfidentialFeatureConfig {
+            guardrail_enabled: true,
+            guardrail_model: Some("meta-llama/Llama-Guard-3-8B".into()),
+            guardrail_image_digest: Some(format!("sha256:{}", "c".repeat(64))),
+            guardrail_manifest_sha256: Some("d".repeat(64)),
+            guardrail_mode: Some("enforce".into()),
+            ..ids()
+        }
+    }
+
+    fn features_ok(features: &ConfidentialFeatureConfig) -> ConfidentialFeatures {
+        validate_confidential_startup_with_features(&good_config(), features, &good_flags())
+            .unwrap()
+            .unwrap()
+            .features
+    }
+
+    fn features_refused(features: &ConfidentialFeatureConfig, needles: &[&str]) {
+        let error =
+            validate_confidential_startup_with_features(&good_config(), features, &good_flags())
+                .expect_err("startup should be refused")
+                .to_string();
+        for needle in needles {
+            assert!(error.contains(needle), "{needle:?} not in: {error}");
+        }
+    }
+
+    #[test]
+    fn feature_defaults_add_nothing() {
+        let features = features_ok(&phase1_features());
+        assert!(features.cluster_id.is_none());
+        assert_eq!(features.deployment_id.as_deref(), Some("env_1"));
+        assert!(features.guardrail.is_none());
+        assert!(!features.allow_direct_tls && !features.require_pq_hpke);
+        assert!(!features.require_signed_receipts && !features.require_pq_receipts);
+    }
+
+    /// Audit B8: startup refuses a policy with no usable inference transport.
+    #[test]
+    fn startup_requires_a_usable_inference_transport() {
+        let needle = "no inference transport is usable";
+        // Defaults: no deployment ID (HPKE refused) and Direct TLS off.
+        features_refused(
+            &ConfidentialFeatureConfig::default(),
+            &[needle, env::DYN_CONFIDENTIAL_DEPLOYMENT_ID],
+        );
+        // An invalid deployment ID is no transport either.
+        features_refused(
+            &ConfidentialFeatureConfig {
+                deployment_id: Some("bad id".into()),
+                ..Default::default()
+            },
+            &[env::DYN_CONFIDENTIAL_DEPLOYMENT_ID],
+        );
+        // Either transport is enough.
+        let direct = features_ok(&ConfidentialFeatureConfig {
+            allow_direct_tls: true,
+            ..Default::default()
+        });
+        assert!(direct.allow_direct_tls && direct.deployment_id.is_none());
+        assert_eq!(
+            features_ok(&phase1_features()).deployment_id.as_deref(),
+            Some("env_1")
+        );
+        // The public entry point uses default features, so it fails closed.
+        let error = validate_confidential_startup(&good_config(), &good_flags())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{error}");
+    }
+
+    #[test]
+    fn ids_must_be_authoritative_and_paired() {
+        let features = features_ok(&ids());
+        assert_eq!(features.cluster_id.as_deref(), Some("cls_1"));
+        assert_eq!(features.deployment_id.as_deref(), Some("env_1"));
+        // deployment_id alone is allowed (Enclave Binding v2).
+        features_ok(&ConfidentialFeatureConfig {
+            deployment_id: Some("env_1".into()),
+            ..Default::default()
+        });
+        for bad in ["", "a b", "x/y", &"a".repeat(65), "é"] {
+            features_refused(
+                &ConfidentialFeatureConfig {
+                    cluster_id: Some(bad.to_string()),
+                    deployment_id: Some("env_1".into()),
+                    ..Default::default()
+                },
+                &[env::DYN_CONFIDENTIAL_CLUSTER_ID],
+            );
+        }
+        features_refused(
+            &ConfidentialFeatureConfig {
+                cluster_id: Some("cls_1".into()),
+                ..Default::default()
+            },
+            &["is set without", env::DYN_CONFIDENTIAL_DEPLOYMENT_ID],
+        );
+    }
+
+    #[test]
+    fn receipts_and_pq_need_ids_and_consistent_flags() {
+        let needs_ids = "needs both";
+        for config in [
+            ConfidentialFeatureConfig {
+                require_signed_receipts: true,
+                ..Default::default()
+            },
+            ConfidentialFeatureConfig {
+                require_signed_receipts: true,
+                require_pq_receipts: true,
+                ..Default::default()
+            },
+            ConfidentialFeatureConfig {
+                require_pq_hpke: true,
+                ..Default::default()
+            },
+            ConfidentialFeatureConfig {
+                guardrail_enabled: true,
+                cluster_id: None,
+                deployment_id: None,
+                ..good_guardrail()
+            },
+        ] {
+            features_refused(&config, &[needs_ids]);
+        }
+        features_refused(
+            &ConfidentialFeatureConfig {
+                require_pq_receipts: true,
+                ..ids()
+            },
+            &[env::DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS, "=true"],
+        );
+        features_refused(
+            &ConfidentialFeatureConfig {
+                require_pq_hpke: true,
+                allow_direct_tls: true,
+                ..ids()
+            },
+            &["contradicts"],
+        );
+        let features = features_ok(&ConfidentialFeatureConfig {
+            require_signed_receipts: true,
+            require_pq_receipts: true,
+            require_pq_hpke: true,
+            ..ids()
+        });
+        assert!(features.require_signed_receipts && features.require_pq_receipts);
+        assert!(features.require_pq_hpke);
+    }
+
+    #[test]
+    fn guardrail_policy_is_parsed_and_defaults_are_applied() {
+        let guardrail = features_ok(&good_guardrail()).guardrail.unwrap();
+        assert_eq!(guardrail.model, "meta-llama/Llama-Guard-3-8B");
+        assert_eq!(guardrail.image_digest, [0xcc; 32]);
+        assert_eq!(guardrail.manifest_sha256, [0xdd; 32]);
+        assert_eq!(guardrail.mode, GuardrailMode::Enforce);
+        assert_eq!(guardrail.endpoint.to_string(), "127.0.0.1:8085");
+        assert_eq!(guardrail.timeout, Duration::from_millis(5000));
+        let audit = features_ok(&ConfidentialFeatureConfig {
+            guardrail_mode: Some("audit".into()),
+            guardrail_failure_policy: Some("fail_closed".into()),
+            guardrail_endpoint: Some("http://[::1]:9000".into()),
+            guardrail_timeout_ms: Some("100".into()),
+            ..good_guardrail()
+        })
+        .guardrail
+        .unwrap();
+        assert_eq!(audit.mode, GuardrailMode::Audit);
+        assert_eq!(audit.endpoint.to_string(), "[::1]:9000");
+        assert_eq!(audit.timeout, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn guardrail_settings_are_all_validated() {
+        let cases: [(ConfidentialFeatureConfig, &str); 9] = [
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_model: None,
+                    ..good_guardrail()
+                },
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MODEL,
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_model: Some("no-slash".into()),
+                    ..good_guardrail()
+                },
+                "<org>/<model>",
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_image_digest: Some(format!("sha256:{}", "0".repeat(64))),
+                    ..good_guardrail()
+                },
+                env::DYN_CONFIDENTIAL_GUARDRAIL_IMAGE_DIGEST,
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_manifest_sha256: Some("0".repeat(64)),
+                    ..good_guardrail()
+                },
+                env::DYN_CONFIDENTIAL_GUARDRAIL_MANIFEST_SHA256,
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_mode: Some("monitor".into()),
+                    ..good_guardrail()
+                },
+                "enforce or audit",
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_failure_policy: Some("fail_open".into()),
+                    ..good_guardrail()
+                },
+                "fail_closed",
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_endpoint: Some("http://10.0.0.1:8085".into()),
+                    ..good_guardrail()
+                },
+                env::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT,
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_timeout_ms: Some("99".into()),
+                    ..good_guardrail()
+                },
+                env::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS,
+            ),
+            (
+                ConfidentialFeatureConfig {
+                    guardrail_enabled: false,
+                    ..good_guardrail()
+                },
+                "is off but",
+            ),
+        ];
+        for (config, needle) in cases {
+            features_refused(&config, &[needle]);
+        }
+    }
+
+    #[test]
+    fn loopback_endpoint_accepts_only_literal_loopback() {
+        assert!(parse_loopback_endpoint("http://127.0.0.1:8085").is_some());
+        assert!(parse_loopback_endpoint("http://[::1]:1").is_some());
+        for bad in [
+            "http://localhost:8085",
+            "http://127.0.0.2:8085",
+            "http://0.0.0.0:8085",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8085/",
+            "http://127.0.0.1:08085",
+            "http://user@127.0.0.1:8085",
+            "https://127.0.0.1:8085",
+            "127.0.0.1:8085",
+            "http://[::ffff:127.0.0.1]:8085",
+            "http://[fe80::1%1]:8085",
+        ] {
+            assert!(parse_loopback_endpoint(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn refuses_all_zero_digests() {
+        let mut config = good_config();
+        config.image_digest = Some(format!("sha256:{}", "0".repeat(64)));
+        config.model_manifest_sha256 = Some("0".repeat(64));
+        let error = startup(&config, &good_flags()).unwrap_err().to_string();
+        assert_eq!(error.matches("must not be all zeros").count(), 2, "{error}");
     }
 
     #[test]
@@ -469,9 +1217,7 @@ mod tests {
 
     #[test]
     fn good_config_on_sev_snp_passes_with_defaults() {
-        let policy = validate_confidential_startup(&good_config(), &good_flags())
-            .unwrap()
-            .unwrap();
+        let policy = startup(&good_config(), &good_flags()).unwrap().unwrap();
         assert_eq!(policy.hardware_mode, HardwareMode::SevSnpH100);
         assert_eq!(policy.kv_offload_mode, KvOffloadMode::Disabled);
         assert_eq!(policy.disaggregation_mode, DisaggregationMode::Aggregated);
@@ -485,9 +1231,7 @@ mod tests {
         let mut config = good_config();
         config.model_manifest_sha256 = Some(MANIFEST.to_ascii_uppercase());
         config.image_digest = Some(format!("sha256:{}", "B".repeat(64)));
-        let policy = validate_confidential_startup(&config, &good_flags())
-            .unwrap()
-            .unwrap();
+        let policy = startup(&config, &good_flags()).unwrap().unwrap();
         assert_eq!(policy.model_manifest_hex(), MANIFEST);
         assert_eq!(policy.image_digest_string(), IMAGE);
     }
@@ -498,9 +1242,7 @@ mod tests {
             cpu_tee: Some(CpuTee::Tdx),
             ..good_flags()
         };
-        let policy = validate_confidential_startup(&good_config(), &flags)
-            .unwrap()
-            .unwrap();
+        let policy = startup(&good_config(), &flags).unwrap().unwrap();
         assert_eq!(policy.hardware_mode, HardwareMode::TdxH100);
     }
 
@@ -538,9 +1280,7 @@ mod tests {
             cpu_tee: None,
             ..good_flags()
         };
-        let policy = validate_confidential_startup(&config, &flags)
-            .unwrap()
-            .unwrap();
+        let policy = startup(&config, &flags).unwrap().unwrap();
         assert_eq!(policy.hardware_mode, HardwareMode::Mock);
     }
 
@@ -560,9 +1300,7 @@ mod tests {
         refused(&config, &good_flags(), "is not one of disabled");
 
         config.kv_offload_mode = Some("encrypted-enclave-only".to_string());
-        let policy = validate_confidential_startup(&config, &good_flags())
-            .unwrap()
-            .unwrap();
+        let policy = startup(&config, &good_flags()).unwrap().unwrap();
         assert_eq!(policy.kv_offload_mode, KvOffloadMode::EncryptedEnclaveOnly);
     }
 
@@ -590,9 +1328,7 @@ mod tests {
         config.disaggregation_mode = Some("disaggregated".to_string());
         config.allow_disagg_blackwell = true;
         config.attestation_mode = Some("blackwell-cc".to_string());
-        let policy = validate_confidential_startup(&config, &good_flags())
-            .unwrap()
-            .unwrap();
+        let policy = startup(&config, &good_flags()).unwrap().unwrap();
         assert_eq!(policy.hardware_mode, HardwareMode::BlackwellCc);
         assert_eq!(
             policy.disaggregation_mode,
@@ -659,15 +1395,27 @@ mod tests {
     fn refuses_the_unvalidated_fips_override_outside_test_builds() {
         let mut config = good_config();
         config.fips_allow_unvalidated_dev = true;
-        let error = validate_startup(&config, &good_flags(), false)
-            .unwrap_err()
-            .to_string();
+        let error =
+            validate_startup_with_features(&config, &phase1_features(), &good_flags(), false)
+                .unwrap_err()
+                .to_string();
         assert!(
             error.contains("DYN_FIPS_ALLOW_UNVALIDATED_DEV is refused"),
             "{error}"
         );
-        assert!(validate_startup(&config, &good_flags(), true).is_ok());
-        assert!(validate_startup(&good_config(), &good_flags(), false).is_ok());
+        assert!(
+            validate_startup_with_features(&config, &phase1_features(), &good_flags(), true)
+                .is_ok()
+        );
+        assert!(
+            validate_startup_with_features(
+                &good_config(),
+                &phase1_features(),
+                &good_flags(),
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -687,6 +1435,7 @@ mod tests {
             "not TLS-verified",
             "IMAGE_DIGEST is not set",
             "MANIFEST_SHA256 is not set",
+            "no inference transport is usable",
         ] {
             assert!(error.contains(needle), "{needle:?} not in: {error}");
         }

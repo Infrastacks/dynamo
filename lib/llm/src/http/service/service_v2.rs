@@ -1311,6 +1311,72 @@ pub(super) static SGLANG_ENABLE_GENERATE_ENV: &str = "DYN_SGLANG_ENABLE_GENERATE
 pub(super) static HTTP_SVC_SGLANG_GENERATE_PATH_ENV: &str = "DYN_HTTP_SVC_SGLANG_GENERATE_PATH";
 /// Environment variable to set the System One endpoint path (default: `/v1/systemone`).
 pub(super) static HTTP_SVC_SYSTEMONE_PATH_ENV: &str = "DYN_HTTP_SVC_SYSTEMONE_PATH";
+/// Every custom route path override. Confidential mode refuses to start when any is set.
+const HTTP_SVC_PATH_ENVS: &[&str] = &[
+    HTTP_SVC_METRICS_PATH_ENV,
+    HTTP_SVC_MODELS_PATH_ENV,
+    HTTP_SVC_HEALTH_PATH_ENV,
+    HTTP_SVC_LIVE_PATH_ENV,
+    HTTP_SVC_CHAT_PATH_ENV,
+    HTTP_SVC_CMP_PATH_ENV,
+    HTTP_SVC_EMB_PATH_ENV,
+    HTTP_SVC_CLASSIFY_PATH_ENV,
+    HTTP_SVC_RERANK_PATH_ENV,
+    HTTP_SVC_POOLING_PATH_ENV,
+    HTTP_SVC_RESPONSES_PATH_ENV,
+    HTTP_SVC_FILES_PATH_ENV,
+    HTTP_SVC_BATCHES_PATH_ENV,
+    HTTP_SVC_ANTHROPIC_PATH_ENV,
+    HTTP_SVC_VLLM_GENERATE_PATH_ENV,
+    HTTP_SVC_SGLANG_GENERATE_PATH_ENV,
+    HTTP_SVC_SYSTEMONE_PATH_ENV,
+];
+
+/// Settings that would expose a route outside the confidential allowlist.
+struct ConfidentialServiceSettings<'a> {
+    path_overrides: Vec<&'static str>,
+    admin_api: bool,
+    batch_gateway_url: Option<&'a str>,
+}
+
+/// Refuse a confidential frontend that would serve any route the confidential
+/// middleware does not gate: custom paths, the admin listener, or the batch proxy.
+fn check_confidential_service_settings(settings: &ConfidentialServiceSettings<'_>) -> Result<()> {
+    let mut violations = Vec::new();
+    if !settings.path_overrides.is_empty() {
+        violations.push(format!(
+            "custom route paths are not allowed in confidential mode: {}",
+            settings.path_overrides.join(", ")
+        ));
+    }
+    if settings.admin_api {
+        violations.push(format!(
+            "the admin API ({}) is not allowed in confidential mode",
+            env_llm::DYN_ENABLE_FRONTEND_ADMIN_API
+        ));
+    }
+    if settings.batch_gateway_url.is_some() {
+        violations.push("the batch gateway proxy is not allowed in confidential mode".to_string());
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "confidential mode refused to start:\n  - {}",
+            violations.join("\n  - ")
+        )
+    }
+}
+
+/// The custom route path variables set in the environment (an empty value counts as set).
+fn configured_path_overrides(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    HTTP_SVC_PATH_ENVS
+        .iter()
+        .copied()
+        .filter(|name| lookup(name).is_some())
+        .collect()
+}
+
 /// Resolve legacy backend switches once; readiness and routing use the same formats.
 fn configured_generate_routes(
     enable_engine_apis: bool,
@@ -1441,6 +1507,16 @@ impl HttpServiceConfigBuilder {
                 "RL worker discovery serves plaintext HTTP and is not allowed in confidential mode"
             );
         }
+        if confidential.is_some() {
+            check_confidential_service_settings(&ConfidentialServiceSettings {
+                path_overrides: configured_path_overrides(|name| {
+                    std::env::var_os(name).map(|_| String::new())
+                }),
+                admin_api: config.enable_admin_api
+                    || env_is_truthy(env_llm::DYN_ENABLE_FRONTEND_ADMIN_API),
+                batch_gateway_url: config.batch_gateway_url.as_deref(),
+            })?;
+        }
         let state = Arc::new(State::new(
             model_manager,
             discovery_client,
@@ -1557,7 +1633,7 @@ impl HttpServiceConfigBuilder {
             super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
             super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
         ];
-        if let Some(confidential) = confidential {
+        if let Some(confidential) = confidential.clone() {
             system_routes
                 .push(crate::confidential::attestation_route_set(confidential)?.into_parts());
         }
@@ -1611,6 +1687,14 @@ impl HttpServiceConfigBuilder {
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
+        }
+        if let Some(confidential) = confidential.clone() {
+            // HPKE, replay defense, guardrails, receipts, and sealing for the five
+            // inference routes; every other inference path answers 404.
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                confidential,
+                crate::confidential::confidential_middleware,
+            ));
         }
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
@@ -1694,6 +1778,16 @@ impl HttpServiceConfigBuilder {
 
         // Echo x-request-id from request to response headers for client correlation
         let router = router.layer(axum::middleware::from_fn(echo_request_id_header));
+
+        // Default-deny: in confidential mode only the gated inference routes and the
+        // attestation, health, live, metrics, and model-list routes are reachable.
+        let router = match confidential.clone() {
+            Some(confidential) => router.layer(axum::middleware::from_fn_with_state(
+                confidential,
+                crate::confidential::middleware::confidential_route_gate,
+            )),
+            None => router,
+        };
 
         let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
         let rl_router = if enable_rl_router {
@@ -1932,6 +2026,51 @@ impl HttpServiceConfigBuilder {
             routes.push((endpoint_type, docs, route));
         }
         Ok(routes)
+    }
+}
+
+#[cfg(test)]
+mod confidential_gate_tests {
+    use super::*;
+
+    #[test]
+    fn confidential_mode_refuses_custom_paths_admin_api_and_batch_proxy() {
+        let clean = ConfidentialServiceSettings {
+            path_overrides: Vec::new(),
+            admin_api: false,
+            batch_gateway_url: None,
+        };
+        assert!(check_confidential_service_settings(&clean).is_ok());
+
+        let overrides = configured_path_overrides(|name| {
+            matches!(
+                name,
+                "DYN_HTTP_SVC_CHAT_PATH" | "DYN_HTTP_SVC_SYSTEMONE_PATH"
+            )
+            .then(String::new)
+        });
+        assert_eq!(
+            overrides,
+            ["DYN_HTTP_SVC_CHAT_PATH", "DYN_HTTP_SVC_SYSTEMONE_PATH"]
+        );
+        assert_eq!(configured_path_overrides(|_| None), Vec::<&str>::new());
+        assert_eq!(configured_path_overrides(|_| Some(String::new())).len(), 17);
+
+        let error = check_confidential_service_settings(&ConfidentialServiceSettings {
+            path_overrides: overrides,
+            admin_api: true,
+            batch_gateway_url: Some("http://gateway"),
+        })
+        .unwrap_err()
+        .to_string();
+        for needle in [
+            "DYN_HTTP_SVC_CHAT_PATH",
+            "DYN_HTTP_SVC_SYSTEMONE_PATH",
+            "admin API",
+            "batch gateway",
+        ] {
+            assert!(error.contains(needle), "{needle} in {error}");
+        }
     }
 }
 
