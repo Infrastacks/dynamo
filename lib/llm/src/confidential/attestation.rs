@@ -71,6 +71,29 @@ pub struct AttestationBundle {
     pub tls_spki_sha256: String,
     /// Standard base64 of the raw 32-byte X25519 public key.
     pub hpke_public_key_base64: String,
+    /// Binding v2+ fields. Each is present iff it is hashed into the binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    /// `sha256:<64 lowercase hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_image_digest: Option<String>,
+    /// 64 lowercase hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_manifest_sha256: Option<String>,
+    /// `enforce` or `audit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_mode: Option<String>,
+    /// Standard base64 of the 65-byte uncompressed SEC1 P-256 receipt key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_signing_public_key_base64: Option<String>,
+    /// Standard base64 of the 1216-byte X-Wing public key (`ek_M || pk_X`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hpke_public_key_base64: Option<String>,
+    /// Standard base64 of the 1952-byte ML-DSA-65 receipt key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_receipt_signing_public_key_base64: Option<String>,
     pub evidence: HardwareAttestationEvidence,
     /// RFC 3339 UTC timestamp.
     pub issued_at: String,
@@ -386,6 +409,9 @@ pub fn build_attestation_bundle(
     let report_data_hash = compute_report_data_hash(identity.binding(), &nonce);
     let evidence = state.provider().collect(&report_data_hash)?;
     let b64 = &base64::engine::general_purpose::STANDARD;
+    // Publish exactly the inputs the identity hashed into its binding.
+    let options = identity.options();
+    let guardrail = options.guardrail.as_ref();
     Ok(AttestationBundle {
         schema_version: SCHEMA_VERSION.to_string(),
         confidential_mode: true,
@@ -398,6 +424,16 @@ pub fn build_attestation_bundle(
         tls_cert_pem: identity.tls_cert_pem().to_string(),
         tls_spki_sha256: identity.tls_spki_sha256_hex(),
         hpke_public_key_base64: identity.hpke_public_key_base64(),
+        cluster_id: options.cluster_id.clone(),
+        deployment_id: options.deployment_id.clone(),
+        guardrail_image_digest: guardrail.map(|g| format!("sha256:{}", hex_lower(&g.0))),
+        guardrail_manifest_sha256: guardrail.map(|g| hex_lower(&g.1)),
+        guardrail_mode: guardrail.map(|g| g.2.to_string()),
+        receipt_signing_public_key_base64: identity.receipt_public_key().map(|k| b64.encode(k)),
+        pq_hpke_public_key_base64: identity.pq_hpke_key().map(|k| b64.encode(k.public_key())),
+        pq_receipt_signing_public_key_base64: identity
+            .pq_receipt_public_key()
+            .map(|k| b64.encode(k)),
         evidence: HardwareAttestationEvidence {
             hardware_mode: state.provider().hardware_mode(),
             nonce: hex_lower(&nonce),
@@ -735,6 +771,94 @@ mod tests {
         assert_eq!(gpu.len(), prefix.len() + expected.len());
         assert_eq!(&gpu[..prefix.len()], prefix);
         assert_eq!(&gpu[prefix.len()..], &expected);
+    }
+
+    /// A v4 identity publishes every bound field, and an external verifier
+    /// recomputes the v4 binding from the published fields alone.
+    #[test]
+    fn v4_bundle_publishes_every_bound_field() {
+        use crate::confidential::identity::{
+            BindingInputs, GuardrailBinding, IdentityOptions, compute_enclave_binding_versioned,
+        };
+        let options = IdentityOptions {
+            cluster_id: Some("cls_1".into()),
+            deployment_id: Some("env_1".into()),
+            guardrail: Some(([0x33; 32], [0x44; 32], "enforce")),
+            signed_receipts: true,
+            pq_hpke: true,
+            pq_receipts: true,
+        };
+        let identity = EnclaveIdentity::generate_with(&MANIFEST, &IMAGE, options).unwrap();
+        let state =
+            ConfidentialState::new(mock_policy(), identity, Arc::new(MockAttestationProvider));
+        let bundle = build_attestation_bundle(&state, [0x44; 32]).unwrap();
+        let json = serde_json::to_value(&bundle).unwrap();
+        for key in [
+            "clusterId",
+            "deploymentId",
+            "guardrailImageDigest",
+            "guardrailManifestSha256",
+            "guardrailMode",
+            "receiptSigningPublicKeyBase64",
+            "pqHpkePublicKeyBase64",
+            "pqReceiptSigningPublicKeyBase64",
+        ] {
+            assert!(json.get(key).is_some(), "{key} missing");
+        }
+        assert_eq!(
+            json["guardrailImageDigest"],
+            format!("sha256:{}", "33".repeat(32))
+        );
+        assert_eq!(json["guardrailManifestSha256"], "44".repeat(32));
+        assert_eq!(json["guardrailMode"], "enforce");
+
+        let b64 = &base64::engine::general_purpose::STANDARD;
+        let decode = |v: &Option<String>| b64.decode(v.as_ref().unwrap()).unwrap();
+        let hpke: [u8; 32] = b64
+            .decode(&bundle.hpke_public_key_base64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let receipt = decode(&bundle.receipt_signing_public_key_base64);
+        let pq_hpke = decode(&bundle.pq_hpke_public_key_base64);
+        let pq_receipt = decode(&bundle.pq_receipt_signing_public_key_base64);
+        assert_eq!(
+            (receipt.len(), pq_hpke.len(), pq_receipt.len()),
+            (65, 1216, 1952)
+        );
+        let manifest = decode_lower_hex_32(&bundle.model_manifest_sha256).unwrap();
+        let image =
+            decode_lower_hex_32(bundle.image_digest.strip_prefix("sha256:").unwrap()).unwrap();
+        let g_image = decode_lower_hex_32(
+            bundle
+                .guardrail_image_digest
+                .as_deref()
+                .unwrap()
+                .strip_prefix("sha256:")
+                .unwrap(),
+        )
+        .unwrap();
+        let g_manifest =
+            decode_lower_hex_32(bundle.guardrail_manifest_sha256.as_deref().unwrap()).unwrap();
+        let mut inputs =
+            BindingInputs::v1(state.identity().tls_spki_der(), &hpke, &manifest, &image);
+        inputs.deployment_id = bundle.deployment_id.as_deref();
+        inputs.cluster_id = bundle.cluster_id.as_deref();
+        inputs.guardrail = Some(GuardrailBinding {
+            image_digest: &g_image,
+            manifest_sha256: &g_manifest,
+            mode: bundle.guardrail_mode.as_deref().unwrap(),
+        });
+        inputs.receipt_public_key = Some(&receipt);
+        inputs.pq_hpke_public_key = Some(&pq_hpke);
+        inputs.pq_receipt_public_key = Some(&pq_receipt);
+        let binding = compute_enclave_binding_versioned(&inputs).unwrap();
+        assert_eq!(&binding, state.identity().binding());
+        let nonce = decode_lower_hex_32(&bundle.evidence.nonce).unwrap();
+        assert_eq!(
+            bundle.evidence.report_data_hash,
+            hex_lower(&compute_report_data_hash(&binding, &nonce))
+        );
     }
 
     #[test]
