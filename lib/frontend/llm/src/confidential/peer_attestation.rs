@@ -1,0 +1,829 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Short-lived peer pins for confidential transports.
+//! Callers must authenticate the peer ID and role before issuing challenges
+//! or submitting evidence. Failed admissions revoke the named peer's pin.
+
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
+
+use super::hpke::decode_base64_strict;
+use super::identity::{BindingInputs, GuardrailBinding, sha256};
+use super::{
+    AttestationBundle, ConfidentialPolicy, DisaggregationMode, HardwareMode,
+    compute_enclave_binding_versioned, compute_report_data_hash, decode_lower_hex_32,
+};
+
+const MAX_PENDING_NONCES: usize = 256;
+const NONCE_TTL: Duration = Duration::from_secs(60);
+const MAX_TLS_CERT_PEM_BYTES: usize = 8 * 1024;
+const MAX_EVIDENCE_BASE64_BYTES: usize = 128 * 1024;
+pub const MAX_ATTESTED_PEERS: usize = 256;
+pub const DEFAULT_PEER_ATTESTATION_TTL_SECS: u64 = 300;
+pub(super) const PEER_TTL_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PeerRole {
+    Prefill,
+    Decode,
+    Router,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PeerReject {
+    #[error("peer_invalid_ttl")]
+    InvalidTtl,
+    #[error("peer_invalid_id")]
+    InvalidId,
+    #[error("peer_not_confidential")]
+    NotConfidential,
+    #[error("peer_fips_required")]
+    FipsRequired,
+    #[error("peer_hardware_denied")]
+    HardwareDenied,
+    #[error("peer_image_denied")]
+    ImageDenied,
+    #[error("peer_manifest_denied")]
+    ManifestDenied,
+    #[error("peer_invalid_nonce")]
+    InvalidNonce,
+    #[error("peer_nonce_mismatch")]
+    NonceMismatch,
+    #[error("peer_nonce_generation_failed")]
+    NonceGenerationFailed,
+    #[error("peer_spki_already_pinned")]
+    SpkiAlreadyPinned,
+    #[error("peer_evidence_verifier_unconfigured")]
+    EvidenceVerifierUnconfigured,
+    #[error("peer_invalid_evidence")]
+    InvalidEvidence,
+    #[error("peer_invalid_certificate")]
+    InvalidCertificate,
+    #[error("peer_spki_mismatch")]
+    SpkiMismatch,
+    #[error("peer_invalid_binding")]
+    InvalidBinding,
+    #[error("peer_registry_full")]
+    RegistryFull,
+    #[error("peer_unknown")]
+    UnknownPeer,
+    #[error("peer_expired")]
+    Expired,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerEnclavePolicy {
+    pub required_hardware_modes: Vec<HardwareMode>,
+    pub require_blackwell_tee_io: bool,
+    pub require_fips: bool,
+    pub allowed_image_digests: Vec<[u8; 32]>,
+    pub allowed_model_manifests: Vec<[u8; 32]>,
+    pub ttl_secs: u64,
+}
+
+impl From<&ConfidentialPolicy> for PeerEnclavePolicy {
+    fn from(policy: &ConfidentialPolicy) -> Self {
+        Self {
+            required_hardware_modes: vec![policy.hardware_mode],
+            require_blackwell_tee_io: policy.disaggregation_mode
+                == DisaggregationMode::BlackwellTeeIo,
+            require_fips: policy.fips_mode,
+            allowed_image_digests: vec![policy.image_digest],
+            allowed_model_manifests: vec![policy.model_manifest_sha256],
+            ttl_secs: policy.peer_attestation_ttl_secs,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerEnclaveRecord {
+    pub peer_id: String,
+    pub role: PeerRole,
+    pub tls_spki_sha256: [u8; 32],
+    pub expires_at_ms: i64,
+    pub expires_at_instant: Instant,
+}
+
+impl PeerEnclaveRecord {
+    fn expired(&self, now_ms: i64, now: Instant) -> bool {
+        now_ms >= self.expires_at_ms || now >= self.expires_at_instant
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPeerEvidence {
+    pub report_data: [u8; 64],
+    pub hardware_mode: HardwareMode,
+    pub gpu_nonce: [u8; 32],
+}
+
+/// Implementations must authenticate both hardware reports against trusted
+/// roots and return only claims verified from those reports.
+/// Configure the verifier for the registry's policy. It must independently
+/// enforce required FIPS and TEE-IO settings from authenticated measurements
+/// and reject evidence that cannot establish them. The bundle flags are
+/// unbound consistency checks and cannot prove these settings.
+pub trait PeerEvidenceVerifier: Send + Sync + std::fmt::Debug {
+    fn verify_evidence(
+        &self,
+        cpu_quote: &[u8],
+        gpu_evidence: &[u8],
+    ) -> Result<VerifiedPeerEvidence, PeerReject>;
+}
+
+#[derive(Debug)]
+pub struct FailClosedPeerEvidenceVerifier;
+
+impl PeerEvidenceVerifier for FailClosedPeerEvidenceVerifier {
+    fn verify_evidence(&self, _: &[u8], _: &[u8]) -> Result<VerifiedPeerEvidence, PeerReject> {
+        Err(PeerReject::EvidenceVerifierUnconfigured)
+    }
+}
+
+#[derive(Default)]
+struct RegistryState {
+    peers: HashMap<String, PeerEnclaveRecord>,
+    pending: HashMap<(String, PeerRole, [u8; 32]), (i64, Instant)>,
+}
+
+impl RegistryState {
+    fn purge_nonces(&mut self, now_ms: i64, now: Instant) {
+        self.pending
+            .retain(|_, (wall, monotonic)| now_ms < *wall && now < *monotonic);
+    }
+}
+
+fn validate_id(peer_id: &str) -> Result<(), PeerReject> {
+    if !(1..=128).contains(&peer_id.len()) || !peer_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(PeerReject::InvalidId);
+    }
+    Ok(())
+}
+
+pub struct PeerAttestationRegistry {
+    policy: PeerEnclavePolicy,
+    verifier: Arc<dyn PeerEvidenceVerifier>,
+    state: RwLock<RegistryState>,
+}
+
+impl PeerAttestationRegistry {
+    pub fn new(
+        policy: PeerEnclavePolicy,
+        verifier: Arc<dyn PeerEvidenceVerifier>,
+    ) -> Result<Self, PeerReject> {
+        if !PEER_TTL_RANGE.contains(&policy.ttl_secs) {
+            return Err(PeerReject::InvalidTtl);
+        }
+        Ok(Self {
+            policy,
+            verifier,
+            state: RwLock::default(),
+        })
+    }
+
+    pub fn issue_nonce(
+        &self,
+        peer_id: &str,
+        role: PeerRole,
+        now_ms: i64,
+    ) -> Result<String, PeerReject> {
+        validate_id(peer_id)?;
+        let wall = now_ms
+            .checked_add(NONCE_TTL.as_millis() as i64)
+            .ok_or(PeerReject::InvalidTtl)?;
+        let mut nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| PeerReject::NonceGenerationFailed)?;
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        state.purge_nonces(now_ms, now);
+        if state.pending.len() >= MAX_PENDING_NONCES {
+            return Err(PeerReject::RegistryFull);
+        }
+        state
+            .pending
+            .insert((peer_id.into(), role, nonce), (wall, now + NONCE_TTL));
+        Ok(super::hex_lower(&nonce))
+    }
+
+    pub fn admit_peer(
+        &self,
+        peer_id: &str,
+        role: PeerRole,
+        bundle: &AttestationBundle,
+        expected_nonce_hex: &str,
+        now_ms: i64,
+    ) -> Result<PeerEnclaveRecord, PeerReject> {
+        validate_id(peer_id)?;
+        let start = Instant::now();
+        let nonce = decode_lower_hex_32(expected_nonce_hex).ok_or(PeerReject::InvalidNonce);
+        // Run the potentially slow verifier before locking, but defer all
+        // errors until the previous pin has been removed.
+        let result =
+            nonce.and_then(|bytes| self.policy.verify(bundle, &bytes, self.verifier.as_ref()));
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.peers.remove(peer_id);
+        let now = Instant::now();
+        state.purge_nonces(now_ms, now);
+        let issued = state
+            .pending
+            .remove(&(peer_id.into(), role, nonce?))
+            .is_some();
+        let tls_spki_sha256 = result?;
+        if !issued {
+            return Err(PeerReject::NonceMismatch);
+        }
+        let ttl = Duration::from_secs(self.policy.ttl_secs);
+        let expires_at_instant = start + ttl;
+        let expires_at_ms = now_ms
+            .checked_add(ttl.as_millis() as i64)
+            .ok_or(PeerReject::InvalidTtl)?;
+        let record = PeerEnclaveRecord {
+            peer_id: peer_id.into(),
+            role,
+            tls_spki_sha256,
+            expires_at_ms,
+            expires_at_instant,
+        };
+        let peers = &mut state.peers;
+        if record.expired(now_ms, now) {
+            return Err(PeerReject::Expired);
+        }
+        peers.retain(|_, peer| !peer.expired(now_ms, now));
+        if peers
+            .values()
+            .any(|peer| peer.tls_spki_sha256 == tls_spki_sha256)
+        {
+            return Err(PeerReject::SpkiAlreadyPinned);
+        }
+        if peers.len() >= MAX_ATTESTED_PEERS {
+            return Err(PeerReject::RegistryFull);
+        }
+        peers.insert(record.peer_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    /// Compare the pin with the SPKI hash from the authenticated TLS handshake.
+    pub fn verify_peer_spki(
+        &self,
+        peer_id: &str,
+        presented_spki_sha256: &[u8; 32],
+        now_ms: i64,
+    ) -> Result<PeerRole, PeerReject> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let peer = state.peers.get(peer_id).ok_or(PeerReject::UnknownPeer)?;
+        if peer.expired(now_ms, Instant::now()) {
+            // Remove observed expirations so a wall-clock rollback cannot revive them.
+            drop(state);
+            self.purge_expired(now_ms);
+            return Err(PeerReject::Expired);
+        }
+        verify_slices_are_equal(&peer.tls_spki_sha256, presented_spki_sha256)
+            .map_err(|_| PeerReject::SpkiMismatch)?;
+        Ok(peer.role)
+    }
+
+    pub fn revoke_peer(&self, peer_id: &str) -> bool {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peers
+            .remove(peer_id)
+            .is_some()
+    }
+
+    pub fn purge_expired(&self, now_ms: i64) -> usize {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.purge_nonces(now_ms, Instant::now());
+        let peers = &mut state.peers;
+        let before = peers.len();
+        let now = Instant::now();
+        peers.retain(|_, peer| !peer.expired(now_ms, now));
+        before - peers.len()
+    }
+}
+
+fn image_digest(value: &str) -> Option<[u8; 32]> {
+    decode_lower_hex_32(value.strip_prefix("sha256:")?)
+}
+
+impl PeerEnclavePolicy {
+    fn verify(
+        &self,
+        bundle: &AttestationBundle,
+        nonce: &[u8; 32],
+        verifier: &dyn PeerEvidenceVerifier,
+    ) -> Result<[u8; 32], PeerReject> {
+        let evidence = &bundle.evidence;
+        if !bundle.confidential_mode {
+            return Err(PeerReject::NotConfidential);
+        }
+        if self.require_fips && !bundle.fips_mode {
+            return Err(PeerReject::FipsRequired);
+        }
+        let image = image_digest(&bundle.image_digest)
+            .filter(|d| self.allowed_image_digests.contains(d))
+            .ok_or(PeerReject::ImageDenied)?;
+        let manifest = decode_lower_hex_32(&bundle.model_manifest_sha256)
+            .filter(|d| self.allowed_model_manifests.contains(d))
+            .ok_or(PeerReject::ManifestDenied)?;
+        if decode_lower_hex_32(&evidence.nonce).as_ref() != Some(nonce) {
+            return Err(PeerReject::InvalidNonce);
+        }
+        if bundle.tls_cert_pem.len() > MAX_TLS_CERT_PEM_BYTES {
+            return Err(PeerReject::InvalidCertificate);
+        }
+        if evidence.cpu_quote_base64.len() > MAX_EVIDENCE_BASE64_BYTES
+            || evidence.gpu_evidence_base64.len() > MAX_EVIDENCE_BASE64_BYTES
+        {
+            return Err(PeerReject::InvalidEvidence);
+        }
+        let cpu =
+            decode_base64_strict(&evidence.cpu_quote_base64).ok_or(PeerReject::InvalidEvidence)?;
+        let gpu = decode_base64_strict(&evidence.gpu_evidence_base64)
+            .ok_or(PeerReject::InvalidEvidence)?;
+        let verified = verifier.verify_evidence(&cpu, &gpu)?;
+        if verified.gpu_nonce != *nonce {
+            return Err(PeerReject::NonceMismatch);
+        }
+        if verified.hardware_mode != evidence.hardware_mode
+            || !self
+                .required_hardware_modes
+                .contains(&verified.hardware_mode)
+            || (self.require_blackwell_tee_io
+                && (verified.hardware_mode != HardwareMode::BlackwellCc
+                    || bundle.disaggregation_mode != DisaggregationMode::BlackwellTeeIo))
+        {
+            return Err(PeerReject::HardwareDenied);
+        }
+        let spki = certificate_spki(&bundle.tls_cert_pem).ok_or(PeerReject::InvalidCertificate)?;
+        let pin = sha256(&spki);
+        if Some(pin) != decode_lower_hex_32(&bundle.tls_spki_sha256) {
+            return Err(PeerReject::SpkiMismatch);
+        }
+        let binding =
+            bundle_binding(bundle, &spki, &manifest, &image).ok_or(PeerReject::InvalidBinding)?;
+        let hash = compute_report_data_hash(&binding, nonce);
+        if verified.report_data != super::attestation::tee_report_data(&hash)
+            || Some(hash) != decode_lower_hex_32(&evidence.report_data_hash)
+        {
+            return Err(PeerReject::InvalidBinding);
+        }
+        Ok(pin)
+    }
+}
+
+fn certificate_spki(pem: &str) -> Option<Vec<u8>> {
+    let body = pem
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")?
+        .strip_suffix("-----END CERTIFICATE-----")?;
+    let der = CertificateDer::from(decode_base64_strict(&body.lines().collect::<String>())?);
+    let cert = ParsedCertificate::try_from(&der).ok()?;
+    Some(cert.subject_public_key_info().as_ref().to_vec())
+}
+
+fn bundle_binding(
+    bundle: &AttestationBundle,
+    spki: &[u8],
+    manifest: &[u8; 32],
+    image: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let hpke = decode_base64_strict(&bundle.hpke_public_key_base64)?
+        .try_into()
+        .ok()?;
+    let mut inputs = BindingInputs::v1(spki, &hpke, manifest, image);
+    inputs.deployment_id = bundle.deployment_id.as_deref();
+    inputs.cluster_id = bundle.cluster_id.as_deref();
+    let (guard_image, guard_manifest);
+    match (
+        bundle.guardrail_image_digest.as_deref(),
+        bundle.guardrail_manifest_sha256.as_deref(),
+        bundle.guardrail_mode.as_deref(),
+    ) {
+        (None, None, None) => {}
+        (Some(digest), Some(hash), Some(mode)) => {
+            guard_image = image_digest(digest)?;
+            guard_manifest = decode_lower_hex_32(hash)?;
+            inputs.guardrail = Some(GuardrailBinding {
+                image_digest: &guard_image,
+                manifest_sha256: &guard_manifest,
+                mode,
+            });
+        }
+        _ => return None,
+    }
+    // A malformed optional key must never be treated as an absent key.
+    fn key(value: Option<&str>) -> Option<Option<Vec<u8>>> {
+        match value {
+            None => Some(None),
+            Some(raw) => decode_base64_strict(raw).map(Some),
+        }
+    }
+    let receipt = key(bundle.receipt_signing_public_key_base64.as_deref())?;
+    let pq_hpke = key(bundle.pq_hpke_public_key_base64.as_deref())?;
+    let pq_receipt = key(bundle.pq_receipt_signing_public_key_base64.as_deref())?;
+    inputs.receipt_public_key = receipt.as_deref();
+    inputs.pq_hpke_public_key = pq_hpke.as_deref();
+    inputs.pq_receipt_public_key = pq_receipt.as_deref();
+    compute_enclave_binding_versioned(&inputs).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confidential::{
+        ConfidentialState, EnclaveIdentity, IdentityOptions, MockAttestationProvider,
+        build_attestation_bundle,
+        test_support::{IMAGE, MANIFEST, mock_policy},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    #[derive(Debug)]
+    struct MockPeerEvidenceVerifier;
+
+    impl PeerEvidenceVerifier for MockPeerEvidenceVerifier {
+        fn verify_evidence(
+            &self,
+            cpu: &[u8],
+            gpu: &[u8],
+        ) -> Result<VerifiedPeerEvidence, PeerReject> {
+            Ok(VerifiedPeerEvidence {
+                report_data: cpu.try_into().map_err(|_| PeerReject::InvalidEvidence)?,
+                hardware_mode: HardwareMode::BlackwellCc,
+                gpu_nonce: gpu.try_into().map_err(|_| PeerReject::InvalidEvidence)?,
+            })
+        }
+    }
+
+    fn state(options: IdentityOptions) -> ConfidentialState {
+        let mut policy = mock_policy();
+        policy.hardware_mode = HardwareMode::BlackwellCc;
+        policy.disaggregation_mode = DisaggregationMode::BlackwellTeeIo;
+        policy.require_peer_attestation = true;
+        let identity = EnclaveIdentity::generate_with(&MANIFEST, &IMAGE, options).unwrap();
+        ConfidentialState::new(policy, identity, Arc::new(MockAttestationProvider))
+    }
+
+    fn challenge(
+        state: &ConfidentialState,
+        registry: &PeerAttestationRegistry,
+        id: &str,
+        now: i64,
+    ) -> AttestationBundle {
+        let nonce = registry.issue_nonce(id, PeerRole::Prefill, now).unwrap();
+        let bytes = decode_lower_hex_32(&nonce).unwrap();
+        let mut bundle = build_attestation_bundle(state, bytes).unwrap();
+        let evidence = &mut bundle.evidence;
+        evidence.hardware_mode = HardwareMode::BlackwellCc;
+        let hash = decode_lower_hex_32(&evidence.report_data_hash).unwrap();
+        evidence.cpu_quote_base64 =
+            STANDARD.encode(super::super::attestation::tee_report_data(&hash));
+        evidence.gpu_evidence_base64 = STANDARD.encode(bytes);
+        bundle
+    }
+
+    fn fixture(options: IdentityOptions) -> (PeerAttestationRegistry, AttestationBundle) {
+        let state = state(options);
+        let registry = PeerAttestationRegistry::new(
+            state.peer_registry().unwrap().policy.clone(),
+            Arc::new(MockPeerEvidenceVerifier),
+        )
+        .unwrap();
+        let bundle = challenge(&state, &registry, "p", 0);
+        (registry, bundle)
+    }
+
+    fn admit(
+        registry: &PeerAttestationRegistry,
+        id: &str,
+        bundle: &AttestationBundle,
+        now: i64,
+    ) -> Result<PeerEnclaveRecord, PeerReject> {
+        registry.admit_peer(id, PeerRole::Prefill, bundle, &bundle.evidence.nonce, now)
+    }
+
+    #[test]
+    fn pins_versioned_bundles_and_rejects_failed_refresh() {
+        for options in [
+            IdentityOptions::default(),
+            IdentityOptions {
+                deployment_id: Some("env_1".into()),
+                ..Default::default()
+            },
+            IdentityOptions {
+                cluster_id: Some("cls_1".into()),
+                deployment_id: Some("env_1".into()),
+                signed_receipts: true,
+                ..Default::default()
+            },
+            IdentityOptions {
+                cluster_id: Some("cls_1".into()),
+                deployment_id: Some("env_1".into()),
+                guardrail: Some(([0x33; 32], [0x44; 32], "enforce")),
+                signed_receipts: true,
+                pq_hpke: true,
+                pq_receipts: true,
+            },
+        ] {
+            let source = state(options);
+            let registry = PeerAttestationRegistry::new(
+                source.peer_registry().unwrap().policy.clone(),
+                Arc::new(MockPeerEvidenceVerifier),
+            )
+            .unwrap();
+            let bundle = challenge(&source, &registry, "p", 0);
+            let pin = decode_lower_hex_32(&bundle.tls_spki_sha256).unwrap();
+            let record = admit(&registry, "p", &bundle, 0).unwrap();
+            assert_eq!(record.expires_at_ms, 300_000);
+            assert_eq!(
+                registry.verify_peer_spki("p", &pin, 1),
+                Ok(PeerRole::Prefill)
+            );
+            assert_eq!(
+                registry.verify_peer_spki("p", &[0; 32], 1),
+                Err(PeerReject::SpkiMismatch)
+            );
+            let mut bundle = challenge(&source, &registry, "p", 1);
+            bundle.deployment_id = Some("env_2".into());
+            assert_eq!(
+                admit(&registry, "p", &bundle, 1).unwrap_err(),
+                PeerReject::InvalidBinding
+            );
+            assert_eq!(
+                registry.verify_peer_spki("p", &pin, 2),
+                Err(PeerReject::UnknownPeer)
+            );
+
+            let valid = challenge(&source, &registry, "p", 2);
+            admit(&registry, "p", &valid, 2).unwrap();
+            assert!(registry.revoke_peer("p"));
+            assert!(!registry.revoke_peer("p"));
+            assert_eq!(
+                registry.verify_peer_spki("p", &pin, 3),
+                Err(PeerReject::UnknownPeer)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_claims_and_evidence() {
+        use PeerReject::*;
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        for id in ["", "bad\n", "é", &"a".repeat(129)] {
+            assert_eq!(admit(&registry, id, &bundle, 0).unwrap_err(), InvalidId);
+        }
+        for nonce in ["00".repeat(32), "AB".repeat(32), "ab".repeat(31)] {
+            assert_eq!(
+                registry
+                    .admit_peer("p", PeerRole::Decode, &bundle, &nonce, 0)
+                    .unwrap_err(),
+                InvalidNonce
+            );
+        }
+        let reject = |expected, change: fn(&mut AttestationBundle)| {
+            let mut bad = bundle.clone();
+            change(&mut bad);
+            assert_eq!(admit(&registry, "p", &bad, 0).unwrap_err(), expected);
+        };
+        reject(NotConfidential, |b| b.confidential_mode = false);
+        reject(HardwareDenied, |b| {
+            b.disaggregation_mode = DisaggregationMode::SingleCvm
+        });
+        reject(ImageDenied, |b| {
+            b.image_digest = format!("sha256:{}", "ff".repeat(32))
+        });
+        reject(ImageDenied, |b| b.image_digest = "22".repeat(32));
+        reject(ManifestDenied, |b| {
+            b.model_manifest_sha256 = "ff".repeat(32)
+        });
+        reject(InvalidEvidence, |b| b.evidence.cpu_quote_base64.clear());
+        reject(InvalidEvidence, |b| b.evidence.gpu_evidence_base64.clear());
+        reject(InvalidEvidence, |b| {
+            b.evidence.cpu_quote_base64 = "!!!!".into()
+        });
+        reject(InvalidEvidence, |b| {
+            b.evidence.gpu_evidence_base64 = "AB==".into()
+        });
+        reject(InvalidCertificate, |b| b.tls_cert_pem.clear());
+        reject(SpkiMismatch, |b| b.tls_spki_sha256 = "00".repeat(32));
+        reject(SpkiMismatch, |b| {
+            b.tls_cert_pem = fixture(IdentityOptions::default()).1.tls_cert_pem
+        });
+        reject(InvalidBinding, |b| {
+            b.evidence.report_data_hash = "00".repeat(32)
+        });
+        reject(InvalidBinding, |b| b.guardrail_mode = Some("audit".into()));
+        reject(InvalidBinding, |b| {
+            b.pq_hpke_public_key_base64 = Some(String::new())
+        });
+        reject(InvalidBinding, |b| b.hpke_public_key_base64.clear());
+        assert!(registry.state.read().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn independently_enforces_blackwell_and_fips() {
+        let (registry, mut bundle) = fixture(IdentityOptions::default());
+        let mut policy = registry.policy.clone();
+        policy
+            .required_hardware_modes
+            .push(HardwareMode::SevSnpH100);
+        policy.require_fips = true;
+        let registry =
+            PeerAttestationRegistry::new(policy, Arc::new(MockPeerEvidenceVerifier)).unwrap();
+        bundle.fips_mode = false;
+        assert_eq!(
+            admit(&registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::FipsRequired
+        );
+        bundle.fips_mode = true;
+        bundle.evidence.hardware_mode = HardwareMode::SevSnpH100;
+        assert_eq!(
+            admit(&registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::HardwareDenied
+        );
+    }
+
+    #[test]
+    fn expires_on_either_clock_even_after_rollback() {
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        let pin = admit(&registry, "p", &bundle, 0).unwrap().tls_spki_sha256;
+        assert_eq!(
+            registry.verify_peer_spki("p", &pin, 300_000),
+            Err(PeerReject::Expired)
+        );
+        assert_eq!(
+            registry.verify_peer_spki("p", &pin, 0),
+            Err(PeerReject::UnknownPeer)
+        );
+        let bundle = challenge(&state(IdentityOptions::default()), &registry, "p", 100);
+        admit(&registry, "p", &bundle, 100).unwrap();
+        registry
+            .state
+            .write()
+            .unwrap()
+            .peers
+            .get_mut("p")
+            .unwrap()
+            .expires_at_instant = Instant::now();
+        assert_eq!(
+            registry.verify_peer_spki("p", &pin, 0),
+            Err(PeerReject::Expired)
+        );
+    }
+
+    #[test]
+    fn capacity_allows_refresh_and_reclaims_expired_entries() {
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        let record = admit(&registry, "p", &bundle, 0).unwrap();
+        for i in 1..MAX_ATTESTED_PEERS {
+            let mut other = record.clone();
+            other.peer_id = i.to_string();
+            other.tls_spki_sha256 = sha256(other.peer_id.as_bytes());
+            registry
+                .state
+                .write()
+                .unwrap()
+                .peers
+                .insert(other.peer_id.clone(), other);
+        }
+        let source = state(IdentityOptions::default());
+        let extra = challenge(&source, &registry, "extra", 1);
+        assert_eq!(
+            admit(&registry, "extra", &extra, 1).unwrap_err(),
+            PeerReject::RegistryFull
+        );
+        let refresh = challenge(&source, &registry, "p", 1);
+        admit(&registry, "p", &refresh, 1).unwrap();
+        let extra = challenge(&source, &registry, "extra", 300_001);
+        admit(&registry, "extra", &extra, 300_001).unwrap();
+        assert_eq!(registry.purge_expired(600_001), 1);
+    }
+
+    #[test]
+    fn production_registry_rejects_well_formed_evidence() {
+        let source = state(IdentityOptions::default());
+        let registry = source.peer_registry().unwrap();
+        let bundle = challenge(&source, registry, "p", 0);
+        assert_eq!(
+            admit(registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::EvidenceVerifierUnconfigured
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_evidence_before_calling_verifier() {
+        let source = state(IdentityOptions::default());
+        let registry = source.peer_registry().unwrap();
+        for cpu in [true, false] {
+            let mut bundle = challenge(&source, registry, "p", 0);
+            let field = if cpu {
+                &mut bundle.evidence.cpu_quote_base64
+            } else {
+                &mut bundle.evidence.gpu_evidence_base64
+            };
+            *field = "A".repeat(MAX_EVIDENCE_BASE64_BYTES + 4);
+            assert_eq!(
+                admit(registry, "p", &bundle, 0).unwrap_err(),
+                PeerReject::InvalidEvidence
+            );
+        }
+    }
+
+    #[test]
+    fn checks_verified_claims_and_limits() {
+        for offset in [0, 32, 63] {
+            let (registry, mut bundle) = fixture(IdentityOptions::default());
+            let mut report = STANDARD.decode(&bundle.evidence.cpu_quote_base64).unwrap();
+            report[offset] ^= 1;
+            bundle.evidence.cpu_quote_base64 = STANDARD.encode(report);
+            assert_eq!(
+                admit(&registry, "p", &bundle, 0).unwrap_err(),
+                PeerReject::InvalidBinding
+            );
+        }
+        let (registry, mut bundle) = fixture(IdentityOptions::default());
+        bundle.evidence.gpu_evidence_base64 = STANDARD.encode([0; 32]);
+        assert_eq!(
+            admit(&registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+        let (registry, mut bundle) = fixture(IdentityOptions::default());
+        bundle
+            .tls_cert_pem
+            .push_str(&" ".repeat(MAX_TLS_CERT_PEM_BYTES));
+        assert_eq!(
+            admit(&registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::InvalidCertificate
+        );
+    }
+
+    #[test]
+    fn challenges_are_scoped_single_use_and_pins_are_unique() {
+        let (registry, _) = fixture(IdentityOptions::default());
+        let source = state(IdentityOptions::default());
+        let bundle = challenge(&source, &registry, "a", 0);
+        assert_eq!(
+            admit(&registry, "b", &bundle, 0).unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+        assert_eq!(
+            registry
+                .admit_peer("a", PeerRole::Decode, &bundle, &bundle.evidence.nonce, 0)
+                .unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+        let pin = admit(&registry, "a", &bundle, 0).unwrap().tls_spki_sha256;
+        let second = challenge(&source, &registry, "b", 1);
+        assert_eq!(
+            admit(&registry, "b", &second, 1).unwrap_err(),
+            PeerReject::SpkiAlreadyPinned
+        );
+        assert_eq!(
+            admit(&registry, "a", &bundle, 1).unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+        assert_eq!(
+            registry.verify_peer_spki("a", &pin, 1),
+            Err(PeerReject::UnknownPeer)
+        );
+    }
+
+    #[test]
+    fn pending_nonces_are_bounded_and_expire_on_either_clock() {
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        for _ in 1..MAX_PENDING_NONCES {
+            registry.issue_nonce("p", PeerRole::Decode, 0).unwrap();
+        }
+        assert_eq!(
+            registry.issue_nonce("p", PeerRole::Decode, 0),
+            Err(PeerReject::RegistryFull)
+        );
+        assert_eq!(
+            admit(&registry, "p", &bundle, 60_000).unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+        assert!(registry.state.read().unwrap().pending.is_empty());
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        registry
+            .state
+            .write()
+            .unwrap()
+            .pending
+            .values_mut()
+            .next()
+            .unwrap()
+            .1 = Instant::now();
+        assert_eq!(
+            admit(&registry, "p", &bundle, 0).unwrap_err(),
+            PeerReject::NonceMismatch
+        );
+    }
+}

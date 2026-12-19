@@ -26,6 +26,7 @@ pub mod hpke;
 pub mod identity;
 pub mod middleware;
 pub mod padding;
+pub mod peer_attestation;
 pub mod receipts;
 #[cfg(test)]
 mod test_vectors;
@@ -61,6 +62,10 @@ pub use identity::{
     compute_report_data_hash,
 };
 pub use middleware::confidential_middleware;
+pub use peer_attestation::{
+    FailClosedPeerEvidenceVerifier, PeerAttestationRegistry, PeerEnclavePolicy, PeerEnclaveRecord,
+    PeerEvidenceVerifier, PeerReject, PeerRole, VerifiedPeerEvidence,
+};
 
 use dynamo_frontend_protocols::nvext::{NvExt, enforce_confidential_cache_salt};
 
@@ -206,6 +211,7 @@ impl ResolvesServerCert for RotatingCertResolver {
 /// and the hardware evidence source.
 pub struct ConfidentialState {
     policy: ConfidentialPolicy,
+    peer_registry: Option<Arc<PeerAttestationRegistry>>,
     ring: Arc<RwLock<EnclaveKeyRing>>,
     // Only rotators contend here. Readers never wait for key generation.
     rotation: Mutex<()>,
@@ -233,14 +239,18 @@ impl std::fmt::Debug for ConfidentialState {
 }
 
 impl ConfidentialState {
-    /// Build the state. Panics only if the loopback guardrail HTTP client
+    pub fn peer_registry(&self) -> Option<&Arc<PeerAttestationRegistry>> {
+        self.peer_registry.as_ref()
+    }
+
+    /// Build the state. Panics if the guardrail client or peer registry
     /// cannot be built; [`Self::try_new`] returns that error instead.
     pub fn new(
         policy: ConfidentialPolicy,
         identity: EnclaveIdentity,
         provider: Arc<dyn AttestationProvider>,
     ) -> Self {
-        Self::try_new(policy, identity, provider).expect("building the guardrail sidecar client")
+        Self::try_new(policy, identity, provider).expect("building confidential state")
     }
 
     pub fn try_new(
@@ -255,7 +265,18 @@ impl ConfidentialState {
             .as_ref()
             .map(GuardrailClient::new)
             .transpose()?;
+        let peer_registry = policy
+            .require_peer_attestation
+            .then(|| {
+                PeerAttestationRegistry::new(
+                    PeerEnclavePolicy::from(&policy),
+                    Arc::new(FailClosedPeerEvidenceVerifier),
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
+            peer_registry,
             policy,
             ring: Arc::new(RwLock::new(EnclaveKeyRing {
                 current: Arc::new(identity),
@@ -529,6 +550,8 @@ pub(crate) mod test_support {
             image_digest: IMAGE,
             kv_offload_mode: KvOffloadMode::Disabled,
             disaggregation_mode: DisaggregationMode::Aggregated,
+            require_peer_attestation: false,
+            peer_attestation_ttl_secs: peer_attestation::DEFAULT_PEER_ATTESTATION_TTL_SECS,
             lora_manifest_digests: Vec::new(),
             features: ConfidentialFeatures::default(),
         }

@@ -1129,6 +1129,13 @@ pub mod confidential {
     /// `disaggregated`, or `blackwell-tee-io`.
     pub const DYN_CONFIDENTIAL_DISAGGREGATION_MODE: &str = "DYN_CONFIDENTIAL_DISAGGREGATION_MODE";
 
+    /// Peer admission lifetime in seconds (30 through 3600, default 300).
+    pub const DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS: &str =
+        "DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS";
+    /// Require peer admission and SPKI pins. Mandatory for Blackwell TEE-IO.
+    pub const DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION: &str =
+        "DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION";
+
     /// Shared key (64 hex chars, 32 bytes) that verifies the `x-infrastacks-org-sig`
     /// HMAC-SHA256 over `x-infrastacks-org-id`. Unset means no tenant header is trusted.
     pub const DYN_CONFIDENTIAL_TENANT_HMAC_KEY: &str = "DYN_CONFIDENTIAL_TENANT_HMAC_KEY";
@@ -1450,6 +1457,8 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL,
             confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
             confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
+            confidential::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
             confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,
@@ -1516,6 +1525,8 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL,
             confidential::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE,
             confidential::DYN_CONFIDENTIAL_DISAGGREGATION_MODE,
+            confidential::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS,
+            confidential::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
             confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,

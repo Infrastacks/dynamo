@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
+use super::peer_attestation::{DEFAULT_PEER_ATTESTATION_TTL_SECS, PEER_TTL_RANGE};
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::{
     confidential as env, fips as env_fips, nats::tls as nats_tls, request_plane,
@@ -136,6 +137,8 @@ pub struct ConfidentialConfig {
     pub allow_disagg_blackwell: bool,
     pub kv_offload_mode: Option<String>,
     pub disaggregation_mode: Option<String>,
+    pub peer_attestation_ttl_secs: Option<String>,
+    pub require_peer_attestation: Option<String>,
 }
 
 fn env_string(name: &str) -> Option<String> {
@@ -143,6 +146,11 @@ fn env_string(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+// Preserve empty and non-Unicode values so validation cannot silently use a default.
+fn peer_setting(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|raw| raw.to_string_lossy().into_owned())
 }
 
 impl ConfidentialConfig {
@@ -157,6 +165,10 @@ impl ConfidentialConfig {
             allow_disagg_blackwell: env_is_truthy(env::DYN_CONFIDENTIAL_ALLOW_DISAGG_BLACKWELL),
             kv_offload_mode: env_string(env::DYN_CONFIDENTIAL_KV_OFFLOAD_MODE),
             disaggregation_mode: env_string(env::DYN_CONFIDENTIAL_DISAGGREGATION_MODE),
+            peer_attestation_ttl_secs: peer_setting(
+                env::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS,
+            ),
+            require_peer_attestation: peer_setting(env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION),
         }
     }
 }
@@ -404,6 +416,8 @@ pub struct ConfidentialPolicy {
     pub image_digest: [u8; 32],
     pub kv_offload_mode: KvOffloadMode,
     pub disaggregation_mode: DisaggregationMode,
+    pub peer_attestation_ttl_secs: u64,
+    pub require_peer_attestation: bool,
     pub lora_manifest_digests: Vec<String>,
     pub features: ConfidentialFeatures,
 }
@@ -845,6 +859,41 @@ fn validate_startup_with_features(
         }
     };
 
+    let peer_attestation_ttl_secs = match config.peer_attestation_ttl_secs.as_deref() {
+        None => DEFAULT_PEER_ATTESTATION_TTL_SECS,
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|ttl| raw.bytes().all(|b| b.is_ascii_digit()) && PEER_TTL_RANGE.contains(ttl))
+            .unwrap_or_else(|| {
+                violations.push(format!(
+                    "{} must be an integer in 30..=3600",
+                    env::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS
+                ));
+                DEFAULT_PEER_ATTESTATION_TTL_SECS
+            }),
+    };
+    let require_peer_attestation = match config.require_peer_attestation.as_deref() {
+        None => disaggregation_mode == Some(DisaggregationMode::BlackwellTeeIo),
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(_) => {
+            violations.push(format!(
+                "{} must be true, false, 1 or 0",
+                env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION
+            ));
+            true
+        }
+    };
+
+    if disaggregation_mode == Some(DisaggregationMode::BlackwellTeeIo) && !require_peer_attestation
+    {
+        violations.push(format!(
+            "{} cannot be disabled for Blackwell TEE-IO",
+            env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION
+        ));
+    }
+
     if !flags.external_tls_enabled {
         violations.push("the client-facing listener does not serve TLS".to_string());
     }
@@ -932,6 +981,8 @@ fn validate_startup_with_features(
             image_digest,
             kv_offload_mode,
             disaggregation_mode,
+            peer_attestation_ttl_secs,
+            require_peer_attestation,
             lora_manifest_digests: Vec::new(),
             features,
         })),
@@ -961,6 +1012,7 @@ mod tests {
             allow_disagg_blackwell: false,
             kv_offload_mode: None,
             disaggregation_mode: None,
+            ..Default::default()
         }
     }
 
@@ -1441,12 +1493,68 @@ mod tests {
     }
 
     #[test]
+    fn validates_peer_settings() {
+        let mut config = good_config();
+        let policy = startup(&config, &good_flags()).unwrap().unwrap();
+        assert_eq!(policy.peer_attestation_ttl_secs, 300);
+        assert!(!policy.require_peer_attestation);
+        for raw in [
+            "",
+            "abc",
+            "+30",
+            " 300",
+            "29",
+            "3601",
+            "18446744073709551616",
+        ] {
+            config.peer_attestation_ttl_secs = Some(raw.into());
+            refused(
+                &config,
+                &good_flags(),
+                env::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS,
+            );
+        }
+        for ttl in [30, 3600] {
+            config.peer_attestation_ttl_secs = Some(ttl.to_string());
+            assert_eq!(
+                startup(&config, &good_flags())
+                    .unwrap()
+                    .unwrap()
+                    .peer_attestation_ttl_secs,
+                ttl
+            );
+        }
+        config.require_peer_attestation = Some("true".into());
+        assert!(
+            startup(&config, &good_flags())
+                .unwrap()
+                .unwrap()
+                .require_peer_attestation
+        );
+        config.require_peer_attestation = Some("invalid".into());
+        refused(
+            &config,
+            &good_flags(),
+            env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION,
+        );
+    }
+
+    #[test]
     fn allows_disaggregation_on_blackwell_with_opt_in() {
         let mut config = good_config();
         config.disaggregation_mode = Some("disaggregated".to_string());
         config.allow_disagg_blackwell = true;
         config.attestation_mode = Some("blackwell-cc".to_string());
         let policy = startup(&config, &good_flags()).unwrap().unwrap();
+        assert!(policy.require_peer_attestation);
+        for value in ["false", "0"] {
+            config.require_peer_attestation = Some(value.into());
+            refused(
+                &config,
+                &good_flags(),
+                env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION,
+            );
+        }
         assert_eq!(policy.hardware_mode, HardwareMode::BlackwellCc);
         assert_eq!(
             policy.disaggregation_mode,
