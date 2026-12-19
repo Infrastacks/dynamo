@@ -117,7 +117,17 @@ pub struct PeerEnclaveRecord {
 
 impl PeerEnclaveRecord {
     fn expired(&self, now_ms: i64, now: Instant) -> bool {
-        now_ms >= self.expires_at_ms || now >= self.expires_at_instant
+        #[cfg(feature = "silex-confidential")]
+        {
+            let now_wall = (now_ms as u64) ^ (1u64 << 63);
+            let exp_wall = (self.expires_at_ms as u64) ^ (1u64 << 63);
+            let now_mono = u64::from(now >= self.expires_at_instant);
+            super::silex_ffi::record_expired(now_wall, exp_wall, now_mono, 1)
+        }
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            now_ms >= self.expires_at_ms || now >= self.expires_at_instant
+        }
     }
 }
 
@@ -258,45 +268,64 @@ impl SignedHardwareQuoteVerifier {
     }
 
     fn verify_snp(&self, report: &[u8]) -> Result<[u8; 64], PeerReject> {
-        if report.len() != 0x4a0 {
-            return Err(PeerReject::InvalidEvidence);
-        }
-        let version = u32::from_le_bytes(report[..4].try_into().unwrap());
-        let policy = u64::from_le_bytes(report[8..16].try_into().unwrap());
-        let algorithm = u32::from_le_bytes(report[0x34..0x38].try_into().unwrap());
-        let vmpl = u32::from_le_bytes(report[0x30..0x34].try_into().unwrap());
-        const MIGRATE_MA: u64 = 1 << 18;
-        const DEBUG: u64 = 1 << 19;
-        if !matches!(version, 2 | 3)
-            || vmpl != 0
-            || policy & (MIGRATE_MA | DEBUG) != 0
-            || algorithm != 1
+        #[cfg(feature = "silex-confidential")]
         {
-            return Err(PeerReject::InvalidEvidence);
+            let mut report_data = [0u8; 64];
+            let allowed = self.allowed_snp_measurements.as_flattened();
+            if super::silex_ffi::verify_snp_report(
+                report,
+                allowed,
+                &self.snp_vcek_p384_sec1,
+                &mut report_data,
+            ) == 0
+            {
+                Ok(report_data)
+            } else {
+                Err(PeerReject::InvalidEvidence)
+            }
         }
-        // SNP encodes each scalar as a zero-extended 72-byte little-endian integer.
-        let mut signature = [0; 96];
-        for (scalar, out) in report[0x2a0..0x330]
-            .chunks_exact(72)
-            .zip(signature.chunks_exact_mut(48))
+        #[cfg(not(feature = "silex-confidential"))]
         {
-            if scalar[48..] != [0; 24] {
+            if report.len() != 0x4a0 {
                 return Err(PeerReject::InvalidEvidence);
             }
-            out.copy_from_slice(&scalar[..48]);
-            out.reverse();
+            let version = u32::from_le_bytes(report[..4].try_into().unwrap());
+            let policy = u64::from_le_bytes(report[8..16].try_into().unwrap());
+            let algorithm = u32::from_le_bytes(report[0x34..0x38].try_into().unwrap());
+            let vmpl = u32::from_le_bytes(report[0x30..0x34].try_into().unwrap());
+            const MIGRATE_MA: u64 = 1 << 18;
+            const DEBUG: u64 = 1 << 19;
+            if !matches!(version, 2 | 3)
+                || vmpl != 0
+                || policy & (MIGRATE_MA | DEBUG) != 0
+                || algorithm != 1
+            {
+                return Err(PeerReject::InvalidEvidence);
+            }
+            // SNP encodes each scalar as a zero-extended 72-byte little-endian integer.
+            let mut signature = [0; 96];
+            for (scalar, out) in report[0x2a0..0x330]
+                .chunks_exact(72)
+                .zip(signature.chunks_exact_mut(48))
+            {
+                if scalar[48..] != [0; 24] {
+                    return Err(PeerReject::InvalidEvidence);
+                }
+                out.copy_from_slice(&scalar[..48]);
+                out.reverse();
+            }
+            Self::verify_signature(&self.snp_vcek_p384_sec1, &report[..0x2a0], &signature)?;
+            // Visit every entry, even after a match.
+            let measurement = &report[0x90..0xc0];
+            let mut allowed = false;
+            for expected in &self.allowed_snp_measurements {
+                allowed |= verify_slices_are_equal(measurement, expected).is_ok();
+            }
+            if !allowed {
+                return Err(PeerReject::InvalidEvidence);
+            }
+            Ok(report[0x50..0x90].try_into().unwrap())
         }
-        Self::verify_signature(&self.snp_vcek_p384_sec1, &report[..0x2a0], &signature)?;
-        // Visit every entry, even after a match.
-        let measurement = &report[0x90..0xc0];
-        let mut allowed = false;
-        for expected in &self.allowed_snp_measurements {
-            allowed |= verify_slices_are_equal(measurement, expected).is_ok();
-        }
-        if !allowed {
-            return Err(PeerReject::InvalidEvidence);
-        }
-        Ok(report[0x50..0x90].try_into().unwrap())
     }
 
     fn verify_nras(&self, token: &[u8]) -> Result<(HardwareMode, [u8; 32]), PeerReject> {
@@ -370,19 +399,41 @@ impl SignedHardwareQuoteVerifier {
 
 impl PeerEvidenceVerifier for SignedHardwareQuoteVerifier {
     fn check_policy(&self, policy: &PeerEnclavePolicy) -> Result<(), PeerReject> {
-        if !matches!(
-            self.hardware_mode,
-            HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
-        ) || !policy.required_hardware_modes.contains(&self.hardware_mode)
-            || (policy.require_blackwell_tee_io && self.hardware_mode != HardwareMode::BlackwellCc)
+        #[cfg(feature = "silex-confidential")]
         {
-            return Err(PeerReject::HardwareDenied);
+            let hardware_allowed = matches!(
+                self.hardware_mode,
+                HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
+            ) && policy.required_hardware_modes.contains(&self.hardware_mode);
+            match super::silex_ffi::check_policy(
+                hardware_allowed,
+                policy.require_blackwell_tee_io,
+                self.hardware_mode == HardwareMode::BlackwellCc,
+                policy.require_fips,
+                false,
+            ) {
+                0 => Ok(()),
+                1 | 2 => Err(PeerReject::HardwareDenied),
+                _ => Err(PeerReject::FipsRequired),
+            }
         }
-        // Neither signed report in this profile attests FIPS mode.
-        if policy.require_fips {
-            return Err(PeerReject::FipsRequired);
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            if !matches!(
+                self.hardware_mode,
+                HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
+            ) || !policy.required_hardware_modes.contains(&self.hardware_mode)
+                || (policy.require_blackwell_tee_io
+                    && self.hardware_mode != HardwareMode::BlackwellCc)
+            {
+                return Err(PeerReject::HardwareDenied);
+            }
+            // Neither signed report in this profile attests FIPS mode.
+            if policy.require_fips {
+                return Err(PeerReject::FipsRequired);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn verify_evidence(
@@ -420,13 +471,23 @@ impl RegistryState {
 }
 
 pub(super) fn validate_id(peer_id: &str) -> Result<(), PeerReject> {
-    if peer_id.trim() != peer_id
-        || !(1..=128).contains(&peer_id.len())
-        || !peer_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    #[cfg(feature = "silex-confidential")]
     {
-        return Err(PeerReject::InvalidId);
+        if super::silex_ffi::validate_peer_id(peer_id.as_bytes()) != 0 {
+            return Err(PeerReject::InvalidId);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "silex-confidential"))]
+    {
+        if peer_id.trim() != peer_id
+            || !(1..=128).contains(&peer_id.len())
+            || !peer_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err(PeerReject::InvalidId);
+        }
+        Ok(())
+    }
 }
 
 pub struct PeerAttestationRegistry {

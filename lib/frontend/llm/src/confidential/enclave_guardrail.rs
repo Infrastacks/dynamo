@@ -84,37 +84,71 @@ fn validate_media(
         return Err(NonTextContent);
     }
     let bytes = STANDARD.decode(data).map_err(|_| NonTextContent)?;
-    if bytes.is_empty() || bytes.len() > limit {
-        return Err(NonTextContent);
+    #[cfg(feature = "silex-confidential")]
+    {
+        if bytes.is_empty() {
+            return Err(NonTextContent);
+        }
+        let mime_code = match (kind, mime) {
+            (MediaKind::Image, "image/png") => 0u8,
+            (MediaKind::Image, "image/jpeg") => 1u8,
+            (MediaKind::Image, "image/gif") => 2u8,
+            (MediaKind::Image, "image/webp") => 3u8,
+            (MediaKind::Audio, "audio/wav") => 4u8,
+            (MediaKind::Audio, "audio/mpeg") => 5u8,
+            (MediaKind::Audio, "audio/ogg") => 6u8,
+            (MediaKind::Audio, "audio/webm") => 7u8,
+            _ => return Err(NonTextContent),
+        };
+        if !super::silex_ffi::validate_media_magic(mime_code, &bytes) {
+            return Err(NonTextContent);
+        }
+        let mut parts_count = 0usize;
+        if super::silex_ffi::check_media_budget(data.len(), bytes.len(), total, &mut parts_count)
+            != 0
+        {
+            return Err(NonTextContent);
+        }
+        let mut digest_out = [0u8; 32];
+        if super::silex_ffi::hash_media(&bytes, &mut digest_out) != 0 {
+            return Err(NonTextContent);
+        }
+        Ok((bytes.len(), super::hex_lower(&digest_out)))
     }
-    let valid = match (kind, mime) {
-        (MediaKind::Image, "image/png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        (MediaKind::Image, "image/jpeg") => bytes.starts_with(b"\xff\xd8\xff"),
-        (MediaKind::Image, "image/gif") => {
-            bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+    #[cfg(not(feature = "silex-confidential"))]
+    {
+        if bytes.is_empty() || bytes.len() > limit {
+            return Err(NonTextContent);
         }
-        (MediaKind::Image, "image/webp") => {
-            bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+        let valid = match (kind, mime) {
+            (MediaKind::Image, "image/png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            (MediaKind::Image, "image/jpeg") => bytes.starts_with(b"\xff\xd8\xff"),
+            (MediaKind::Image, "image/gif") => {
+                bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+            }
+            (MediaKind::Image, "image/webp") => {
+                bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+            }
+            (MediaKind::Audio, "audio/wav") => {
+                bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
+            }
+            (MediaKind::Audio, "audio/mpeg") => {
+                bytes.starts_with(b"ID3")
+                    || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+            }
+            (MediaKind::Audio, "audio/ogg") => bytes.starts_with(b"OggS"),
+            (MediaKind::Audio, "audio/webm") => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+            _ => false,
+        };
+        if !valid {
+            return Err(NonTextContent);
         }
-        (MediaKind::Audio, "audio/wav") => {
-            bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
-        }
-        (MediaKind::Audio, "audio/mpeg") => {
-            bytes.starts_with(b"ID3")
-                || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
-        }
-        (MediaKind::Audio, "audio/ogg") => bytes.starts_with(b"OggS"),
-        (MediaKind::Audio, "audio/webm") => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
-        _ => false,
-    };
-    if !valid {
-        return Err(NonTextContent);
+        *total += bytes.len();
+        Ok((
+            bytes.len(),
+            super::hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref()),
+        ))
     }
-    *total += bytes.len();
-    Ok((
-        bytes.len(),
-        super::hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref()),
-    ))
 }
 
 #[derive(Default)]
@@ -360,7 +394,21 @@ impl GuardrailClient {
             }
         }
         match serde_json::from_slice::<EvaluateResponse>(&body) {
+            #[cfg(feature = "silex-confidential")]
+            Ok(parsed) => match super::silex_ffi::parse_verdict(parsed.verdict.as_bytes()) {
+                0 => SidecarVerdict::Allow,
+                1 => SidecarVerdict::Block,
+                _ => {
+                    tracing::warn!(
+                        error_code = "guardrail_bad_verdict",
+                        "guardrail evaluation failed"
+                    );
+                    SidecarVerdict::ErrorFailClosed
+                }
+            },
+            #[cfg(not(feature = "silex-confidential"))]
             Ok(parsed) if parsed.verdict == "allow" => SidecarVerdict::Allow,
+            #[cfg(not(feature = "silex-confidential"))]
             Ok(parsed) if parsed.verdict == "block" => SidecarVerdict::Block,
             _ => {
                 tracing::warn!(
@@ -403,12 +451,40 @@ impl InferenceRoute {
     }
 
     pub fn from_path(path: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|route| route.path() == path)
+        #[cfg(feature = "silex-confidential")]
+        {
+            match super::silex_ffi::route_from_path(path.as_bytes()) {
+                0 => Some(Self::ChatCompletions),
+                1 => Some(Self::Completions),
+                2 => Some(Self::Embeddings),
+                3 => Some(Self::Messages),
+                4 => Some(Self::Responses),
+                _ => None,
+            }
+        }
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            Self::ALL.into_iter().find(|route| route.path() == path)
+        }
     }
 
     /// Embeddings produce vectors; their output is not evaluated.
     pub fn evaluates_output(&self) -> bool {
-        *self != Self::Embeddings
+        #[cfg(feature = "silex-confidential")]
+        {
+            let code = match self {
+                Self::ChatCompletions => 0u8,
+                Self::Completions => 1u8,
+                Self::Embeddings => 2u8,
+                Self::Messages => 3u8,
+                Self::Responses => 4u8,
+            };
+            super::silex_ffi::route_evaluates_output(code)
+        }
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            *self != Self::Embeddings
+        }
     }
 }
 

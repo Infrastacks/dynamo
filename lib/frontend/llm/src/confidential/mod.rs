@@ -30,6 +30,8 @@ pub mod peer_attestation;
 pub mod peer_tls;
 pub mod receipts;
 pub mod replay_nats;
+#[cfg(feature = "silex-confidential")]
+pub(crate) mod silex_ffi;
 #[cfg(test)]
 mod test_vectors;
 

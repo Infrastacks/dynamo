@@ -80,6 +80,12 @@ fn sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
 
 /// Replace `s` with `n - s` when `s > n/2`, so every signature is canonical low-S.
 pub fn normalize_low_s(signature: &mut [u8; 64]) {
+    #[cfg(feature = "silex-confidential")]
+    {
+        if super::silex_ffi::normalize_low_s(signature) {
+            return;
+        }
+    }
     let s = limbs(&signature[32..]);
     if greater(&s, &P256_HALF_N) {
         let low = sub(&P256_N, &s);
@@ -91,10 +97,17 @@ pub fn normalize_low_s(signature: &mut [u8; 64]) {
 
 /// True when `0 < r < n` and `0 < s <= n/2`.
 pub fn is_canonical_low_s(signature: &[u8; 64]) -> bool {
-    let r = limbs(&signature[..32]);
-    let s = limbs(&signature[32..]);
-    let zero = [0u64; 4];
-    r != zero && greater(&P256_N, &r) && s != zero && !greater(&s, &P256_HALF_N)
+    #[cfg(feature = "silex-confidential")]
+    {
+        super::silex_ffi::is_canonical_low_s(signature)
+    }
+    #[cfg(not(feature = "silex-confidential"))]
+    {
+        let r = limbs(&signature[..32]);
+        let s = limbs(&signature[32..]);
+        let zero = [0u64; 4];
+        r != zero && greater(&P256_N, &r) && s != zero && !greater(&s, &P256_HALF_N)
+    }
 }
 
 /// Guardrail outcome recorded in a receipt.
@@ -133,6 +146,13 @@ impl GuardrailVerdict {
 
 /// Lowercase hex `SHA-256("infrastacks-request-id-v1\n" || request_id)`.
 pub fn compute_request_id_hash(request_id: &str) -> String {
+    #[cfg(feature = "silex-confidential")]
+    {
+        let mut hex_out = [0u8; 64];
+        if super::silex_ffi::hash_request_id(request_id.as_bytes(), &mut hex_out) == 0 {
+            return String::from_utf8(hex_out.to_vec()).expect("Silex hex output is ASCII");
+        }
+    }
     let mut input = REQUEST_ID_HASH_DOMAIN.to_vec();
     input.extend_from_slice(request_id.as_bytes());
     hex_lower(&sha256(&input))
@@ -157,19 +177,51 @@ pub struct ReceiptPayload {
 
 impl ReceiptPayload {
     fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            (self.guardrail_verdict == GuardrailVerdict::Disabled)
-                == self.guardrail_manifest_sha256.is_none(),
-            "guardrailManifestSha256 is required iff guardrailVerdict is not disabled"
-        );
-        const MAX_SAFE: u64 = (1 << 53) - 1;
-        anyhow::ensure!(
-            self.input_tokens <= MAX_SAFE
-                && self.output_tokens <= MAX_SAFE
-                && self.timestamp_ms > 0
-                && self.timestamp_ms <= MAX_SAFE,
-            "receipt integers must be safe integers"
-        );
+        #[cfg(feature = "silex-confidential")]
+        {
+            let verdict_code = match self.guardrail_verdict {
+                GuardrailVerdict::Allow => 0u8,
+                GuardrailVerdict::BlockInput => 1u8,
+                GuardrailVerdict::BlockOutput => 2u8,
+                GuardrailVerdict::ErrorFailClosed => 3u8,
+                GuardrailVerdict::Disabled => 4u8,
+            };
+            match super::silex_ffi::check_payload_invariants(
+                verdict_code,
+                self.guardrail_manifest_sha256.is_some(),
+                self.input_tokens,
+                self.output_tokens,
+                self.timestamp_ms,
+                false,
+                false,
+            ) {
+                0 => {}
+                1 | 2 => {
+                    anyhow::bail!(
+                        "guardrailManifestSha256 is required iff guardrailVerdict is not disabled"
+                    );
+                }
+                _ => {
+                    anyhow::bail!("receipt integers must be safe integers");
+                }
+            }
+        }
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            anyhow::ensure!(
+                (self.guardrail_verdict == GuardrailVerdict::Disabled)
+                    == self.guardrail_manifest_sha256.is_none(),
+                "guardrailManifestSha256 is required iff guardrailVerdict is not disabled"
+            );
+            const MAX_SAFE: u64 = (1 << 53) - 1;
+            anyhow::ensure!(
+                self.input_tokens <= MAX_SAFE
+                    && self.output_tokens <= MAX_SAFE
+                    && self.timestamp_ms > 0
+                    && self.timestamp_ms <= MAX_SAFE,
+                "receipt integers must be safe integers"
+            );
+        }
         Ok(())
     }
 

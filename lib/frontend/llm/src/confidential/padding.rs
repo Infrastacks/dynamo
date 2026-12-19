@@ -496,7 +496,14 @@ impl<'a> Parser<'a> {
 
 /// True iff `value` is a power of two in `[min, max]`.
 pub fn is_valid_bucket(value: usize, min: usize, max: usize) -> bool {
-    (min..=max).contains(&value) && value.is_power_of_two()
+    #[cfg(feature = "silex-confidential")]
+    {
+        super::silex_ffi::is_valid_bucket(value, min, max)
+    }
+    #[cfg(not(feature = "silex-confidential"))]
+    {
+        (min..=max).contains(&value) && value.is_power_of_two()
+    }
 }
 
 /// A parsed `x-infrastacks-padding-policy` header.
@@ -508,6 +515,7 @@ pub struct PaddingPolicy {
     pub max_jitter_ms: u64,
 }
 
+#[cfg(not(feature = "silex-confidential"))]
 fn canonical_decimal(raw: &str, allow_zero: bool) -> Option<u64> {
     let canonical = (raw == "0" && allow_zero)
         || (!raw.is_empty()
@@ -521,29 +529,42 @@ fn canonical_decimal(raw: &str, allow_zero: bool) -> Option<u64> {
 
 /// Parse `req=<n>;res=<n>;jitter=<n>` with the SDK's bucket and jitter rules.
 pub fn parse_padding_header(raw: &str) -> Option<PaddingPolicy> {
-    let mut parts = raw.split(';');
-    let req = canonical_decimal(parts.next()?.strip_prefix("req=")?, false)?;
-    let res = canonical_decimal(parts.next()?.strip_prefix("res=")?, true)?;
-    let jitter = canonical_decimal(parts.next()?.strip_prefix("jitter=")?, true)?;
-    if parts.next().is_some() {
-        return None;
+    #[cfg(feature = "silex-confidential")]
+    {
+        let (req_bucket_bytes, res_bucket_bytes, max_jitter_ms) =
+            super::silex_ffi::parse_padding_header(raw.as_bytes())?;
+        Some(PaddingPolicy {
+            req_bucket_bytes,
+            res_bucket_bytes,
+            max_jitter_ms,
+        })
     }
-    let req = usize::try_from(req).ok()?;
-    let res = usize::try_from(res).ok()?;
-    if !is_valid_bucket(req, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
-        return None;
+    #[cfg(not(feature = "silex-confidential"))]
+    {
+        let mut parts = raw.split(';');
+        let req = canonical_decimal(parts.next()?.strip_prefix("req=")?, false)?;
+        let res = canonical_decimal(parts.next()?.strip_prefix("res=")?, true)?;
+        let jitter = canonical_decimal(parts.next()?.strip_prefix("jitter=")?, true)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let req = usize::try_from(req).ok()?;
+        let res = usize::try_from(res).ok()?;
+        if !is_valid_bucket(req, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
+            return None;
+        }
+        if res != 0 && !is_valid_bucket(res, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
+            return None;
+        }
+        if jitter > HPKE_MAX_JITTER_MS || (res == 0 && jitter > 0) {
+            return None;
+        }
+        Some(PaddingPolicy {
+            req_bucket_bytes: req,
+            res_bucket_bytes: res,
+            max_jitter_ms: jitter,
+        })
     }
-    if res != 0 && !is_valid_bucket(res, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
-        return None;
-    }
-    if jitter > HPKE_MAX_JITTER_MS || (res == 0 && jitter > 0) {
-        return None;
-    }
-    Some(PaddingPolicy {
-        req_bucket_bytes: req,
-        res_bucket_bytes: res,
-        max_jitter_ms: jitter,
-    })
 }
 
 /// Serialize `fields` and align the UTF-8 length to `bucket` with a `"pad"`
@@ -622,16 +643,37 @@ pub fn verify_canonical_padding(
         Some(_) => return Err(WireError("pad must be a string of zeroes")),
     };
     if let Some(bucket) = expected_bucket {
-        if !is_valid_bucket(bucket, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
-            return Err(WireError("bucket must be a power of two in [64, 65536]"));
+        #[cfg(feature = "silex-confidential")]
+        {
+            match super::silex_ffi::verify_frame(raw, bucket, 0, 0) {
+                0 => {
+                    if pad.is_some_and(|len| len >= bucket) {
+                        return Err(WireError("non-canonical padding length"));
+                    }
+                }
+                1 => return Err(WireError("bucket must be a power of two in [64, 65536]")),
+                2 => {
+                    return Err(WireError(
+                        "plaintext length is not aligned to padding bucket",
+                    ));
+                }
+                3 => return Err(WireError("non-canonical padding length")),
+                _ => return Err(WireError("pad must be a string of zeroes")),
+            }
         }
-        if !raw.len().is_multiple_of(bucket) {
-            return Err(WireError(
-                "plaintext length is not aligned to padding bucket",
-            ));
-        }
-        if pad.is_some_and(|len| len >= bucket) {
-            return Err(WireError("non-canonical padding length"));
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            if !is_valid_bucket(bucket, HPKE_MIN_BUCKET_BYTES, HPKE_MAX_BUCKET_BYTES) {
+                return Err(WireError("bucket must be a power of two in [64, 65536]"));
+            }
+            if !raw.len().is_multiple_of(bucket) {
+                return Err(WireError(
+                    "plaintext length is not aligned to padding bucket",
+                ));
+            }
+            if pad.is_some_and(|len| len >= bucket) {
+                return Err(WireError("non-canonical padding length"));
+            }
         }
     }
     if parsed.to_compact().as_bytes() != raw {
@@ -664,9 +706,22 @@ impl JitterBudget {
         if aws_lc_rs::rand::fill(&mut raw).is_err() {
             return std::time::Duration::ZERO;
         }
-        let delay = (u64::from_le_bytes(raw) % (self.max_jitter_ms + 1)).min(self.remaining_ms);
-        self.remaining_ms -= delay;
-        std::time::Duration::from_millis(delay)
+        #[cfg(feature = "silex-confidential")]
+        {
+            let mut state = super::silex_ffi::JitterState {
+                max_jitter_ms: self.max_jitter_ms,
+                remaining_ms: self.remaining_ms,
+            };
+            let delay = super::silex_ffi::jitter_next_delay(&mut state, u64::from_le_bytes(raw));
+            self.remaining_ms = state.remaining_ms;
+            std::time::Duration::from_millis(delay)
+        }
+        #[cfg(not(feature = "silex-confidential"))]
+        {
+            let delay = (u64::from_le_bytes(raw) % (self.max_jitter_ms + 1)).min(self.remaining_ms);
+            self.remaining_ms -= delay;
+            std::time::Duration::from_millis(delay)
+        }
     }
 
     pub fn remaining_ms(&self) -> u64 {

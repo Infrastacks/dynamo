@@ -14,6 +14,8 @@ description = "Dynamo LLM Library"
 [features]
 fips = ["dynamo-runtime/fips"]
 testing-confidential = []
+# Link the Silex-compiled `libdynamo_confidential.a` pure security cores.
+silex-confidential = []
 default = []
 
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
