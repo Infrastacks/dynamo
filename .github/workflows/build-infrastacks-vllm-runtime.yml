@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CUDA_VERSION: '13.0'
+  CUDA_VERSION: '13.2'
   IMAGE_REPO: ghcr.io/infrastacks/dynamo-vllm-runtime
   IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
 
