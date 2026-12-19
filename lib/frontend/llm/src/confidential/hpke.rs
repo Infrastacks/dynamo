@@ -12,7 +12,7 @@
 //! `packages/private-sdk-py/src/infrastacks_private/hpke.py` byte for byte.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, UnparsedPublicKey};
@@ -937,6 +937,8 @@ pub enum ReplayError {
     Duplicate,
     /// The cache holds only live entries (`503`).
     AtCapacity,
+    /// The shared store could not confirm a reservation (503).
+    Unavailable,
     /// The request is stale against the replica's time high-water mark (`400`).
     Stale,
 }
@@ -948,6 +950,10 @@ impl ReplayError {
             Self::AtCapacity => {
                 HpkeReject::new(StatusCode::SERVICE_UNAVAILABLE, "hpke_replay_cache_full")
             }
+            Self::Unavailable => HpkeReject::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "hpke_replay_store_unavailable",
+            ),
             Self::Stale => HpkeReject::bad("hpke_stale_request"),
         }
     }
@@ -963,6 +969,24 @@ pub trait ReplayStore: Send + Sync + std::fmt::Debug {
         now_ms: i64,
     ) -> Result<(), ReplayError>;
     fn reserve_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ReplayError>;
+}
+
+/// Asynchronous replay admission for local and shared stores.
+#[async_trait::async_trait]
+pub trait AsyncReplayStore: Send + Sync {
+    async fn reserve_scoped(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ReplayError>;
+    async fn reserve_scoped_at(
         &self,
         scope: &[u8; 32],
         request_id: &str,
@@ -989,14 +1013,16 @@ struct ReplayEntries {
 impl ReplayEntries {
     // Project all expiry deadlines onto one monotonic timeline. During rollback
     // advance freshness and eviction together, even if the wall clock stops.
+    fn projected(&self, now: std::time::Instant) -> i64 {
+        let anchor = self.anchor.unwrap_or(now);
+        let elapsed = now.duration_since(anchor).as_millis().min(i64::MAX as u128) as i64;
+        self.high_water_ms.saturating_add(elapsed)
+    }
+
     fn advance(&mut self, wall_ms: i64) -> i64 {
         let now = std::time::Instant::now();
+        let projected = self.projected(now);
         let anchor = self.anchor.get_or_insert(now);
-        let elapsed = now
-            .duration_since(*anchor)
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        let projected = self.high_water_ms.saturating_add(elapsed);
         if wall_ms > projected {
             self.high_water_ms = wall_ms;
             *anchor = now;
@@ -1004,6 +1030,18 @@ impl ReplayEntries {
         } else {
             projected
         }
+    }
+
+    fn check(&self, key: &ReplayKey, issued_at_ms: i64, now_ms: i64) -> Result<(), ReplayError> {
+        if self.by_id.get(key).is_some_and(|expiry| *expiry >= now_ms) {
+            return Err(ReplayError::Duplicate);
+        }
+        if now_ms > issued_at_ms.saturating_add(REQUEST_MAX_AGE_MS)
+            || issued_at_ms > now_ms.saturating_add(REQUEST_MAX_FUTURE_SKEW_MS)
+        {
+            return Err(ReplayError::Stale);
+        }
+        Ok(())
     }
 
     /// Remove every entry whose expiry is before `now_ms`. The expiry itself is still live.
@@ -1026,10 +1064,20 @@ impl ReplayEntries {
 /// eviction use a nondecreasing time high-water mark, so a backward clock step
 /// cannot readmit an evicted request. A full cache refuses a new ID in
 /// `O(log n)` while its earliest entry is live.
-#[derive(Debug)]
 pub struct ReplayGuard {
+    // Additional reservation required for async admission. The synchronous API remains local.
+    pub(super) shared_store: Option<Arc<dyn AsyncReplayStore>>,
     capacity: usize,
     entries: Mutex<ReplayEntries>,
+}
+
+impl std::fmt::Debug for ReplayGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayGuard")
+            .field("capacity", &self.capacity)
+            .field("shared", &self.shared_store.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ReplayGuard {
@@ -1047,6 +1095,7 @@ fn expiry_of(issued_at_ms: i64) -> i64 {
 impl ReplayGuard {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            shared_store: None,
             capacity: capacity.min(MAX_ENTRIES),
             entries: Mutex::new(ReplayEntries::default()),
         }
@@ -1085,6 +1134,31 @@ impl ReplayGuard {
         self.admit(scope, request_id, None, now_ms)
     }
 
+    /// Reserve an authenticated request in the local cache.
+    pub fn reserve_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        self.admit(scope, request_id, Some(issued_at_ms), now_ms)
+    }
+
+    // Read only. Release the lock before shared I/O and recheck at commit.
+    fn check_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued: Option<i64>,
+        wall_ms: i64,
+    ) -> Result<(), ReplayError> {
+        let key = (*scope, request_id.to_owned());
+        let entries = self.lock();
+        let now_ms = wall_ms.max(entries.projected(std::time::Instant::now()));
+        entries.check(&key, issued.unwrap_or(now_ms), now_ms)
+    }
+
     fn admit(
         &self,
         scope: &[u8; 32],
@@ -1097,14 +1171,7 @@ impl ReplayGuard {
         let now_ms = entries.advance(wall_ms);
         let issued_at_ms = issued.unwrap_or(now_ms);
         entries.prune(now_ms);
-        if entries.by_id.contains_key(&key) {
-            return Err(ReplayError::Duplicate);
-        }
-        if now_ms > issued_at_ms.saturating_add(REQUEST_MAX_AGE_MS)
-            || issued_at_ms > now_ms.saturating_add(REQUEST_MAX_FUTURE_SKEW_MS)
-        {
-            return Err(ReplayError::Stale);
-        }
+        entries.check(&key, issued_at_ms, now_ms)?;
         // After the prune, every entry is live: a full cache refuses at once.
         if entries.by_id.len() >= self.capacity {
             return Err(ReplayError::AtCapacity);
@@ -1145,7 +1212,38 @@ impl ReplayStore for ReplayGuard {
         issued_at_ms: i64,
         now_ms: i64,
     ) -> Result<(), ReplayError> {
-        self.admit(scope, request_id, Some(issued_at_ms), now_ms)
+        ReplayGuard::reserve_scoped_at(self, scope, request_id, issued_at_ms, now_ms)
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncReplayStore for ReplayGuard {
+    async fn reserve_scoped(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        if let Some(shared) = &self.shared_store {
+            self.check_scoped_at(scope, request_id, None, now_ms)?;
+            shared.reserve_scoped(scope, request_id, now_ms).await?;
+        }
+        ReplayGuard::reserve_scoped(self, scope, request_id, now_ms)
+    }
+    async fn reserve_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        if let Some(shared) = &self.shared_store {
+            self.check_scoped_at(scope, request_id, Some(issued_at_ms), now_ms)?;
+            shared
+                .reserve_scoped_at(scope, request_id, issued_at_ms, now_ms)
+                .await?;
+        }
+        ReplayGuard::reserve_scoped_at(self, scope, request_id, issued_at_ms, now_ms)
     }
 }
 

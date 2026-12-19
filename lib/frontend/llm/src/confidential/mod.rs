@@ -27,7 +27,9 @@ pub mod identity;
 pub mod middleware;
 pub mod padding;
 pub mod peer_attestation;
+pub mod peer_tls;
 pub mod receipts;
+pub mod replay_nats;
 #[cfg(test)]
 mod test_vectors;
 

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED, UnparsedPublicKey};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
 
 use super::hpke::decode_base64_strict;
@@ -23,6 +25,7 @@ use super::{
 const MAX_PENDING_NONCES: usize = 256;
 const NONCE_TTL: Duration = Duration::from_secs(60);
 const MAX_TLS_CERT_PEM_BYTES: usize = 8 * 1024;
+const MAX_EVIDENCE_BYTES: usize = MAX_EVIDENCE_BASE64_BYTES / 4 * 3;
 const MAX_EVIDENCE_BASE64_BYTES: usize = 128 * 1024;
 pub const MAX_ATTESTED_PEERS: usize = 256;
 pub const DEFAULT_PEER_ATTESTATION_TTL_SECS: u64 = 300;
@@ -37,6 +40,8 @@ pub enum PeerRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PeerReject {
+    #[error("peer_invalid_policy")]
+    InvalidPolicy,
     #[error("peer_invalid_ttl")]
     InvalidTtl,
     #[error("peer_invalid_id")]
@@ -130,6 +135,9 @@ pub struct VerifiedPeerEvidence {
 /// and reject evidence that cannot establish them. The bundle flags are
 /// unbound consistency checks and cannot prove these settings.
 pub trait PeerEvidenceVerifier: Send + Sync + std::fmt::Debug {
+    /// Reject policy requirements this verifier cannot establish.
+    fn check_policy(&self, policy: &PeerEnclavePolicy) -> Result<(), PeerReject>;
+
     fn verify_evidence(
         &self,
         cpu_quote: &[u8],
@@ -141,8 +149,190 @@ pub trait PeerEvidenceVerifier: Send + Sync + std::fmt::Debug {
 pub struct FailClosedPeerEvidenceVerifier;
 
 impl PeerEvidenceVerifier for FailClosedPeerEvidenceVerifier {
+    fn check_policy(&self, _: &PeerEnclavePolicy) -> Result<(), PeerReject> {
+        Err(PeerReject::EvidenceVerifierUnconfigured)
+    }
+
     fn verify_evidence(&self, _: &[u8], _: &[u8]) -> Result<VerifiedPeerEvidence, PeerReject> {
         Err(PeerReject::EvidenceVerifierUnconfigured)
+    }
+}
+
+/// Pin keys from a trusted provisioning path. The NRAS key must be scoped
+/// to the configured GPU class. Blackwell always requires TEE-IO evidence.
+#[derive(Debug)]
+pub struct SignedHardwareQuoteVerifier {
+    snp_vcek_p384_sec1: Vec<u8>,
+    nras_p384_sec1: Vec<u8>,
+    hardware_mode: HardwareMode,
+    allowed_snp_measurements: Vec<[u8; 48]>,
+}
+
+impl SignedHardwareQuoteVerifier {
+    pub fn new(
+        snp_vcek_p384_sec1: Vec<u8>,
+        nras_p384_sec1: Vec<u8>,
+        hardware_mode: HardwareMode,
+        allowed_snp_measurements: Vec<[u8; 48]>,
+    ) -> Result<Self, PeerReject> {
+        if allowed_snp_measurements.is_empty() {
+            return Err(PeerReject::InvalidPolicy);
+        }
+        Ok(Self {
+            snp_vcek_p384_sec1,
+            nras_p384_sec1,
+            hardware_mode,
+            allowed_snp_measurements,
+        })
+    }
+
+    fn verify_signature(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), PeerReject> {
+        if key.len() != 97 || key[0] != 4 || signature.len() != 96 {
+            return Err(PeerReject::InvalidEvidence);
+        }
+        UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
+            .verify(message, signature)
+            .map_err(|_| PeerReject::InvalidEvidence)
+    }
+
+    fn verify_snp(&self, report: &[u8]) -> Result<[u8; 64], PeerReject> {
+        if report.len() != 0x4a0 {
+            return Err(PeerReject::InvalidEvidence);
+        }
+        let version = u32::from_le_bytes(report[..4].try_into().unwrap());
+        let policy = u64::from_le_bytes(report[8..16].try_into().unwrap());
+        let algorithm = u32::from_le_bytes(report[0x34..0x38].try_into().unwrap());
+        let vmpl = u32::from_le_bytes(report[0x30..0x34].try_into().unwrap());
+        const MIGRATE_MA: u64 = 1 << 18;
+        const DEBUG: u64 = 1 << 19;
+        if !matches!(version, 2 | 3)
+            || vmpl != 0
+            || policy & (MIGRATE_MA | DEBUG) != 0
+            || algorithm != 1
+        {
+            return Err(PeerReject::InvalidEvidence);
+        }
+        // SNP encodes each scalar as a zero-extended 72-byte little-endian integer.
+        let mut signature = [0; 96];
+        for (scalar, out) in report[0x2a0..0x330]
+            .chunks_exact(72)
+            .zip(signature.chunks_exact_mut(48))
+        {
+            if scalar[48..] != [0; 24] {
+                return Err(PeerReject::InvalidEvidence);
+            }
+            out.copy_from_slice(&scalar[..48]);
+            out.reverse();
+        }
+        Self::verify_signature(&self.snp_vcek_p384_sec1, &report[..0x2a0], &signature)?;
+        // Visit every entry, even after a match.
+        let measurement = &report[0x90..0xc0];
+        let mut allowed = false;
+        for expected in &self.allowed_snp_measurements {
+            allowed |= verify_slices_are_equal(measurement, expected).is_ok();
+        }
+        if !allowed {
+            return Err(PeerReject::InvalidEvidence);
+        }
+        Ok(report[0x50..0x90].try_into().unwrap())
+    }
+
+    fn verify_nras(&self, token: &[u8]) -> Result<(HardwareMode, [u8; 32]), PeerReject> {
+        use PeerReject::InvalidEvidence;
+        #[derive(serde::Deserialize)]
+        struct Header {
+            alg: String,
+            crit: Option<Vec<String>>,
+            b64: Option<bool>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Claims {
+            secboot: bool,
+            dbgstat: String,
+            eat_nonce: String,
+            #[serde(rename = "x-nvidia-gpu-tee-io")]
+            tee_io: Option<bool>,
+            measres: String,
+            hwmodel: String,
+        }
+        if token.len() > MAX_EVIDENCE_BYTES {
+            return Err(InvalidEvidence);
+        }
+        let token = std::str::from_utf8(token).map_err(|_| InvalidEvidence)?;
+        let (input, signature) = token.rsplit_once('.').ok_or(InvalidEvidence)?;
+        let (header, payload) = input.split_once('.').ok_or(InvalidEvidence)?;
+        let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| InvalidEvidence);
+        let object = |part: &str| {
+            let bytes = decode(part)?;
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err(InvalidEvidence);
+            }
+            Ok(bytes)
+        };
+        let header: Header =
+            serde_json::from_slice(&object(header)?).map_err(|_| InvalidEvidence)?;
+        if header.alg != "ES384" || header.crit.is_some() || header.b64 == Some(false) {
+            return Err(InvalidEvidence);
+        }
+        Self::verify_signature(&self.nras_p384_sec1, input.as_bytes(), &decode(signature)?)?;
+        let claims: Claims =
+            serde_json::from_slice(&object(payload)?).map_err(|_| InvalidEvidence)?;
+        if !claims.secboot || claims.dbgstat != "disabled" || claims.measres != "success" {
+            return Err(InvalidEvidence);
+        }
+        let mut mode = None;
+        for token in claims.hwmodel.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let family = match token.to_ascii_uppercase().as_str() {
+                "B100" | "B200" | "GB200" | "BLACKWELL" => HardwareMode::BlackwellCc,
+                "H100" | "H200" => HardwareMode::SevSnpH100,
+                _ => continue,
+            };
+            if mode.is_some_and(|previous| previous != family) {
+                return Err(InvalidEvidence);
+            }
+            mode = Some(family);
+        }
+        let mode = mode.ok_or(InvalidEvidence)?;
+        if mode == HardwareMode::BlackwellCc && claims.tee_io != Some(true) {
+            return Err(InvalidEvidence);
+        }
+        if self.hardware_mode == HardwareMode::BlackwellCc && mode != HardwareMode::BlackwellCc {
+            return Err(PeerReject::HardwareDenied);
+        }
+        Ok((
+            mode,
+            decode_lower_hex_32(&claims.eat_nonce).ok_or(InvalidEvidence)?,
+        ))
+    }
+}
+
+impl PeerEvidenceVerifier for SignedHardwareQuoteVerifier {
+    fn check_policy(&self, policy: &PeerEnclavePolicy) -> Result<(), PeerReject> {
+        // Neither signed report in this profile attests FIPS mode.
+        if policy.require_fips {
+            return Err(PeerReject::FipsRequired);
+        }
+        Ok(())
+    }
+
+    fn verify_evidence(
+        &self,
+        cpu_quote: &[u8],
+        gpu_evidence: &[u8],
+    ) -> Result<VerifiedPeerEvidence, PeerReject> {
+        if !matches!(
+            self.hardware_mode,
+            HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
+        ) {
+            return Err(PeerReject::HardwareDenied);
+        }
+        let report_data = self.verify_snp(cpu_quote)?;
+        let (hardware_mode, gpu_nonce) = self.verify_nras(gpu_evidence)?;
+        Ok(VerifiedPeerEvidence {
+            report_data,
+            hardware_mode,
+            gpu_nonce,
+        })
     }
 }
 
@@ -349,10 +539,8 @@ impl PeerEnclavePolicy {
             decode_base64_strict(&evidence.cpu_quote_base64).ok_or(PeerReject::InvalidEvidence)?;
         let gpu = decode_base64_strict(&evidence.gpu_evidence_base64)
             .ok_or(PeerReject::InvalidEvidence)?;
+        verifier.check_policy(self)?;
         let verified = verifier.verify_evidence(&cpu, &gpu)?;
-        if verified.gpu_nonce != *nonce {
-            return Err(PeerReject::NonceMismatch);
-        }
         if verified.hardware_mode != evidence.hardware_mode
             || !self
                 .required_hardware_modes
@@ -375,6 +563,9 @@ impl PeerEnclavePolicy {
             || Some(hash) != decode_lower_hex_32(&evidence.report_data_hash)
         {
             return Err(PeerReject::InvalidBinding);
+        }
+        if verified.gpu_nonce != hash {
+            return Err(PeerReject::NonceMismatch);
         }
         Ok(pin)
     }
@@ -437,19 +628,23 @@ fn bundle_binding(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::confidential::{
         ConfidentialState, EnclaveIdentity, IdentityOptions, MockAttestationProvider,
         build_attestation_bundle,
         test_support::{IMAGE, MANIFEST, mock_policy},
     };
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use base64::engine::general_purpose::STANDARD;
 
     #[derive(Debug)]
     struct MockPeerEvidenceVerifier;
 
     impl PeerEvidenceVerifier for MockPeerEvidenceVerifier {
+        fn check_policy(&self, _: &PeerEnclavePolicy) -> Result<(), PeerReject> {
+            Ok(())
+        }
+
         fn verify_evidence(
             &self,
             cpu: &[u8],
@@ -486,7 +681,7 @@ mod tests {
         let hash = decode_lower_hex_32(&evidence.report_data_hash).unwrap();
         evidence.cpu_quote_base64 =
             STANDARD.encode(super::super::attestation::tee_report_data(&hash));
-        evidence.gpu_evidence_base64 = STANDARD.encode(bytes);
+        evidence.gpu_evidence_base64 = STANDARD.encode(hash);
         bundle
     }
 
@@ -508,6 +703,175 @@ mod tests {
         now: i64,
     ) -> Result<PeerEnclaveRecord, PeerReject> {
         registry.admit_peer(id, PeerRole::Prefill, bundle, &bundle.evidence.nonce, now)
+    }
+
+    pub(in crate::confidential) fn tls_peer(
+        now: i64,
+    ) -> (
+        Arc<PeerAttestationRegistry>,
+        Arc<rustls::sign::CertifiedKey>,
+    ) {
+        let source = state(IdentityOptions::default());
+        let registry = PeerAttestationRegistry::new(
+            source.peer_registry().unwrap().policy.clone(),
+            Arc::new(MockPeerEvidenceVerifier),
+        )
+        .unwrap();
+        let bundle = challenge(&source, &registry, "p", now);
+        admit(&registry, "p", &bundle, now).unwrap();
+        (Arc::new(registry), source.identity().certified_key())
+    }
+
+    #[test]
+    fn signed_hardware_admission() {
+        use PeerReject::*;
+        use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as URL;
+        let source = state(IdentityOptions::default());
+        let key = || EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
+        let cpu = key();
+        let gpu = key();
+        let make_verifier = |mode, measurements| {
+            SignedHardwareQuoteVerifier::new(
+                cpu.public_key().as_ref().to_vec(),
+                gpu.public_key().as_ref().to_vec(),
+                mode,
+                measurements,
+            )
+        };
+        assert_eq!(
+            make_verifier(HardwareMode::BlackwellCc, vec![]).unwrap_err(),
+            InvalidPolicy
+        );
+        for (case, expected) in [
+            ("valid", Ok(())),
+            ("trailing", Err(InvalidEvidence)),
+            ("measurement", Err(InvalidEvidence)),
+            ("debug", Err(InvalidEvidence)),
+            ("r padding", Err(InvalidEvidence)),
+            ("s padding", Err(InvalidEvidence)),
+            ("signature", Err(InvalidEvidence)),
+            ("padded", Err(InvalidEvidence)),
+            ("extra part", Err(InvalidEvidence)),
+            ("insecure boot", Err(InvalidEvidence)),
+            ("gpu debug", Err(InvalidEvidence)),
+            ("wrong nonce", Err(NonceMismatch)),
+            ("uppercase", Err(InvalidEvidence)),
+            ("no tee", Err(InvalidEvidence)),
+            ("algorithm", Err(InvalidEvidence)),
+            ("version", Err(InvalidEvidence)),
+            ("short", Err(InvalidEvidence)),
+            ("measres", Err(InvalidEvidence)),
+            ("missing tee", Err(InvalidEvidence)),
+            ("missing model", Err(InvalidEvidence)),
+            ("unknown model", Err(InvalidEvidence)),
+            ("ambiguous", Err(InvalidEvidence)),
+            ("hopper downgrade", Err(HardwareDenied)),
+            ("hopper", Ok(())),
+            ("hopper failure", Err(InvalidEvidence)),
+            ("hopper missing", Err(InvalidEvidence)),
+            ("raw nonce", Err(NonceMismatch)),
+            ("vmpl", Err(InvalidEvidence)),
+            ("migration", Err(InvalidEvidence)),
+            ("future", Err(InvalidEvidence)),
+            ("v3", Ok(())),
+            ("jws alg", Err(InvalidEvidence)),
+        ] {
+            let mut policy = source.peer_registry().unwrap().policy.clone();
+            let mode = if matches!(case, "hopper" | "hopper failure" | "hopper missing") {
+                policy.required_hardware_modes = vec![HardwareMode::SevSnpH100];
+                policy.require_blackwell_tee_io = false;
+                HardwareMode::SevSnpH100
+            } else {
+                HardwareMode::BlackwellCc
+            };
+            let verifier = make_verifier(mode, vec![[1; 48], [2; 48]]).unwrap();
+            let registry = PeerAttestationRegistry::new(policy, Arc::new(verifier)).unwrap();
+            let mut bundle = challenge(&source, &registry, "p", 0);
+            let evidence = &mut bundle.evidence;
+            evidence.hardware_mode = mode;
+            let mut report = vec![0u8; 1184];
+            report[0] = match case {
+                "version" => 1,
+                "v3" => 3,
+                "future" => 4,
+                _ => 2,
+            };
+            report[0x90..0xc0].fill(2);
+            match case {
+                "measurement" => report[0xbf] ^= 1,
+                "migration" => report[10] = 4,
+                "vmpl" => report[0x31] = 1,
+                _ => {}
+            }
+            report[0x34] = u8::from(case != "algorithm");
+            if case == "debug" {
+                report[10] = 8;
+            }
+            report[0x50..0x90]
+                .copy_from_slice(&STANDARD.decode(&evidence.cpu_quote_base64).unwrap());
+            let sig = cpu.sign(&SystemRandom::new(), &report[..0x2a0]).unwrap();
+            for i in 0..48 {
+                report[0x2a0 + i] = sig.as_ref()[47 - i];
+                report[0x2e8 + i] = sig.as_ref()[95 - i];
+            }
+            match case {
+                "trailing" => report.push(0),
+                "r padding" => report[0x2d0] = 1,
+                "s padding" => report[0x32f] = 1,
+                "short" => {
+                    report.pop();
+                }
+                _ => {}
+            }
+            evidence.cpu_quote_base64 = STANDARD.encode(report);
+            let header = serde_json::json!({"alg": if case == "jws alg" {"ES256"} else {"ES384"}});
+            let mut claims = serde_json::json!({
+                "secboot": case != "insecure boot",
+                "dbgstat": if case == "gpu debug" {"enabled"} else {"disabled"},
+                "eat_nonce": match case {"wrong nonce" => "00".repeat(32), "uppercase" => "AA".repeat(32), "raw nonce" => evidence.nonce.clone(), _ => evidence.report_data_hash.clone()},
+                "hwmodel": match case { "hopper downgrade" => "H100", _ if mode == HardwareMode::SevSnpH100 => "NVIDIA H200", "unknown model" => "B2000", "ambiguous" => "H100 B200", _ => "NVIDIA gB200-SXM" },
+                "x-nvidia-gpu-tee-io": case != "no tee",
+                "measres": if matches!(case, "measres" | "hopper failure") {"unknown"} else {"success"},
+            });
+            if case == "hopper missing" {
+                claims.as_object_mut().unwrap().remove("measres");
+            }
+            if case == "missing tee" || mode == HardwareMode::SevSnpH100 {
+                claims
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("x-nvidia-gpu-tee-io");
+            }
+            if case == "missing model" {
+                claims.as_object_mut().unwrap().remove("hwmodel");
+            }
+            let input = format!(
+                "{}.{}",
+                URL.encode(header.to_string()),
+                URL.encode(claims.to_string())
+            );
+            let mut sig = gpu
+                .sign(&SystemRandom::new(), input.as_bytes())
+                .unwrap()
+                .as_ref()
+                .to_vec();
+            if case == "signature" {
+                sig[0] ^= 1;
+            }
+            let suffix = match case {
+                "padded" => "=",
+                "extra part" => ".extra",
+                _ => "",
+            };
+            evidence.gpu_evidence_base64 =
+                STANDARD.encode(format!("{input}.{}{suffix}", URL.encode(sig)));
+            assert_eq!(
+                admit(&registry, "p", &bundle, 0).map(|_| ()),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]

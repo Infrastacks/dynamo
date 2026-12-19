@@ -6,7 +6,7 @@
 //! For each request it:
 //! 1. opens an HPKE envelope (or, only when `DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS`
 //!    allows it, accepts plaintext JSON over the attested TLS listener);
-//! 2. records the request ID in the [`ReplayGuard`](super::hpke::ReplayGuard)
+//! 2. records the request ID in the [`AsyncReplayStore`]
 //!    before any side effect;
 //! 3. runs the input guardrail, then the inner handler, then the output guardrail;
 //! 4. signs a metadata-only receipt;
@@ -34,10 +34,10 @@ use super::enclave_guardrail::{
 use super::guardrails::GuardrailMode;
 use super::hex_lower;
 use super::hpke::{
-    HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_KEY_EPOCH, HPKE_HEADER_REPLICA_ID,
-    HPKE_HEADER_STREAM, HPKE_HEADER_VERSION, HPKE_MAX_ENVELOPE_BYTES, HPKE_MAX_SSE_LINE_BYTES,
-    HPKE_MAX_STREAM_CHUNKS, HPKE_REQUEST_ID_HEADER, HpkeReject, HpkeStreamSealer, KeySchedule,
-    OpenConfig, OuterRequest, RECEIPT_REQUEST_HEADER, ReplayStore, StreamRecord,
+    AsyncReplayStore, HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_KEY_EPOCH,
+    HPKE_HEADER_REPLICA_ID, HPKE_HEADER_STREAM, HPKE_HEADER_VERSION, HPKE_MAX_ENVELOPE_BYTES,
+    HPKE_MAX_SSE_LINE_BYTES, HPKE_MAX_STREAM_CHUNKS, HPKE_REQUEST_ID_HEADER, HpkeReject,
+    HpkeStreamSealer, KeySchedule, OpenConfig, OuterRequest, RECEIPT_REQUEST_HEADER, StreamRecord,
     check_outer_headers, fresh_response_salt, inner_response_fields, looks_like_hpke,
     max_buffered_plaintext_bytes, open_parsed, parse_envelope, replica_id, seal_buffered_response,
 };
@@ -101,6 +101,18 @@ fn log_reject(status: StatusCode, code: &'static str) {
         error_code = code,
         "confidential request rejected"
     );
+}
+
+impl ConfidentialState {
+    /// Require this store in addition to the in-enclave guard on both HTTP paths.
+    pub fn with_replay_store(mut self, store: Arc<dyn AsyncReplayStore>) -> Self {
+        self.replay_guard.shared_store = Some(store);
+        self
+    }
+
+    pub(super) fn replay_store(&self) -> &dyn AsyncReplayStore {
+        self.replay_guard()
+    }
 }
 
 fn plain_error(state: &ConfidentialState, status: StatusCode, code: &'static str) -> Response {
@@ -915,12 +927,16 @@ async fn hpke_request(
         Ok(opened) => opened,
         Err(r) => return reject(r),
     };
-    if let Err(replay) = state.replay_guard().reserve_scoped_at(
-        identity.binding(),
-        &opened.request_id,
-        opened.issued_at_ms,
-        now_ms(),
-    ) {
+    if let Err(replay) = state
+        .replay_store()
+        .reserve_scoped_at(
+            identity.binding(),
+            &opened.request_id,
+            opened.issued_at_ms,
+            now_ms(),
+        )
+        .await
+    {
         return reject(replay.reject());
     }
     let inner_headers = opened.headers;
@@ -1375,7 +1391,11 @@ async fn direct_request(
         return plain_error(&state, StatusCode::BAD_REQUEST, "invalid_request_id");
     };
     let identity = state.identity();
-    if let Err(replay) = state.replay_guard().reserve(&request_id, now_ms()) {
+    if let Err(replay) = state
+        .replay_store()
+        .reserve_scoped(&[0; 32], &request_id, now_ms())
+        .await
+    {
         let reject = replay.reject();
         return plain_error(&state, reject.status, reject.code);
     }
@@ -2828,6 +2848,31 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error_code(&body), "guardrail_buffer_overflow");
         assert_eq!(h.state.buffer_budget().in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_store_outage_blocks_both_paths_before_dispatch() {
+        use crate::confidential::replay_nats::NatsKvReplayStore;
+
+        let mut h = harness(Setup {
+            direct_tls: true,
+            ..Default::default()
+        })
+        .await;
+        let state = Arc::try_unwrap(h.state).unwrap();
+        h.state =
+            Arc::new(state.with_replay_store(Arc::new(NatsKvReplayStore::offline_for_test())));
+        let sent = seal(&h, 4, false, false, None, &chat_body("x", false));
+        for request in [
+            hpke_http(&sent, false, "/v1/chat/completions"),
+            direct_http(chat_body("x", false), Some(&request_id(5))),
+        ] {
+            let (status, _, body) = send(&h, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error_code(&body), "hpke_replay_store_unavailable");
+        }
+        assert!(h.state.replay_guard().is_empty());
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     }
 
     /// Audit B9: Direct TLS reserves the effective request ID before dispatch.
