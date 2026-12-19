@@ -66,8 +66,37 @@ pub use identity::{
 pub use middleware::confidential_middleware;
 pub use peer_attestation::{
     FailClosedPeerEvidenceVerifier, PeerAttestationRegistry, PeerEnclavePolicy, PeerEnclaveRecord,
-    PeerEvidenceVerifier, PeerReject, PeerRole, VerifiedPeerEvidence,
+    PeerEvidenceVerifier, PeerReject, PeerRole, SignedHardwareQuoteVerifier, VerifiedPeerEvidence,
 };
+pub use peer_tls::{
+    PeerSpkiClientCertVerifier, PeerSpkiServerCertVerifier, peer_client_tls_config,
+    peer_server_tls_config,
+};
+pub use replay_nats::{NatsKvReplayStore, ensure_replay_bucket};
+
+fn optional_env(name: &str) -> anyhow::Result<Option<String>> {
+    std::env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{name} must be valid UTF-8"))
+        })
+        .transpose()
+}
+
+fn reject_disabled_peer_settings() -> anyhow::Result<()> {
+    for name in [
+        env::DYN_CONFIDENTIAL_PEER_SNP_VCEK_PUBKEY_HEX,
+        env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX,
+        env::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS,
+    ] {
+        anyhow::ensure!(
+            std::env::var_os(name).is_none(),
+            "hardware pins require peer attestation ({name})"
+        );
+    }
+    Ok(())
+}
 
 use dynamo_frontend_protocols::nvext::{NvExt, enforce_confidential_cache_salt};
 
@@ -199,6 +228,22 @@ impl std::fmt::Debug for RotatingCertResolver {
     }
 }
 
+impl rustls::client::ResolvesClientCert for RotatingCertResolver {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        schemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let key = self.0.read().ok()?.current.certified_key();
+        key.key.choose_scheme(schemes)?;
+        Some(key)
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
 impl ResolvesServerCert for RotatingCertResolver {
     fn resolve(
         &self,
@@ -260,6 +305,30 @@ impl ConfidentialState {
         identity: EnclaveIdentity,
         provider: Arc<dyn AttestationProvider>,
     ) -> anyhow::Result<Self> {
+        Self::build(
+            policy,
+            identity,
+            provider,
+            Arc::new(FailClosedPeerEvidenceVerifier),
+        )
+    }
+
+    /// Use an explicitly provisioned verifier for peer admission.
+    pub fn try_new_with_peer_verifier(
+        policy: ConfidentialPolicy,
+        identity: EnclaveIdentity,
+        provider: Arc<dyn AttestationProvider>,
+        peer_verifier: Arc<dyn PeerEvidenceVerifier>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::build(policy, identity, provider, peer_verifier).map(Arc::new)
+    }
+
+    fn build(
+        policy: ConfidentialPolicy,
+        identity: EnclaveIdentity,
+        provider: Arc<dyn AttestationProvider>,
+        peer_verifier: Arc<dyn PeerEvidenceVerifier>,
+    ) -> anyhow::Result<Self> {
         enable_content_log_redaction();
         let guardrail = policy
             .features
@@ -270,11 +339,8 @@ impl ConfidentialState {
         let peer_registry = policy
             .require_peer_attestation
             .then(|| {
-                PeerAttestationRegistry::new(
-                    PeerEnclavePolicy::from(&policy),
-                    Arc::new(FailClosedPeerEvidenceVerifier),
-                )
-                .map(Arc::new)
+                PeerAttestationRegistry::new(PeerEnclavePolicy::from(&policy), peer_verifier)
+                    .map(Arc::new)
             })
             .transpose()?;
         Ok(Self {
@@ -304,9 +370,39 @@ impl ConfidentialState {
     /// `DYN_CONFIDENTIAL_MODE` is off, and an error when any guardrail fails.
     ///
     /// `external_tls_enabled` reports whether the frontend listener serves TLS.
+    /// Shared replay requires [`Self::from_env_async`].
     pub fn from_env(external_tls_enabled: bool) -> anyhow::Result<Option<Arc<Self>>> {
+        anyhow::ensure!(
+            std::env::var_os(env::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET).is_none(),
+            "DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET requires from_env_async"
+        );
+        Self::build_from_env(external_tls_enabled)?
+            .map(Self::start)
+            .transpose()
+    }
+
+    /// Attach shared replay protection before starting rotation or serving requests.
+    pub async fn from_env_async(external_tls_enabled: bool) -> anyhow::Result<Option<Arc<Self>>> {
+        let bucket = optional_env(env::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET)?;
+        let Some(mut state) = Self::build_from_env(external_tls_enabled)? else {
+            anyhow::ensure!(bucket.is_none(), "NATS replay requires confidential mode");
+            return Ok(None);
+        };
+        if let Some(bucket) = bucket {
+            state = state.with_replay_store(Arc::new(replay_nats::connect(&bucket).await?));
+        }
+        Ok(Some(state.start()?))
+    }
+
+    fn build_from_env(external_tls_enabled: bool) -> anyhow::Result<Option<Self>> {
+        anyhow::ensure!(
+            std::env::var_os(env::DYN_CONFIDENTIAL_REPLAY_NATS_URL).is_none()
+                || std::env::var_os(env::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET).is_some(),
+            "DYN_CONFIDENTIAL_REPLAY_NATS_URL requires DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET"
+        );
         let config = ConfidentialConfig::from_env();
         if !config.enabled {
+            reject_disabled_peer_settings()?;
             return Ok(None);
         }
         let flags = ConfidentialRuntimeFlags::from_env(external_tls_enabled);
@@ -315,6 +411,19 @@ impl ConfidentialState {
         else {
             return Ok(None);
         };
+        let mut verifier: Arc<dyn PeerEvidenceVerifier> = Arc::new(FailClosedPeerEvidenceVerifier);
+        if policy.require_peer_attestation {
+            if let Some(pins) = SignedHardwareQuoteVerifier::from_env(policy.hardware_mode)? {
+                pins.check_policy(&PeerEnclavePolicy::from(&policy))?;
+                verifier = Arc::new(pins);
+            } else {
+                tracing::warn!(
+                    "Peer attestation is active in fail-closed deny-all mode until hardware pins are configured"
+                );
+            }
+        } else {
+            reject_disabled_peer_settings()?;
+        }
         let provider = attestation::provider_for(&policy, &flags)?;
         let tenant_hmac_key = match std::env::var(env::DYN_CONFIDENTIAL_TENANT_HMAC_KEY) {
             Ok(value) => {
@@ -351,14 +460,18 @@ impl ConfidentialState {
             key_overlap_secs = features.key_overlap_secs,
             "confidential mode active"
         );
-        let mut state = Self::try_new(policy, identity, provider)?;
+        let mut state = Self::build(policy, identity, provider, verifier)?;
         state.tenant_hmac_key = tenant_hmac_key;
-        let state = Arc::new(state);
+        Ok(Some(state))
+    }
+
+    fn start(self) -> anyhow::Result<Arc<Self>> {
+        let state = Arc::new(self);
         if state.policy.features.key_rotation_interval_secs.is_some() {
             tokio::runtime::Handle::try_current()?;
             state.spawn_key_rotation_task();
         }
-        Ok(Some(state))
+        Ok(state)
     }
 
     pub fn policy(&self) -> &ConfidentialPolicy {
@@ -516,6 +629,64 @@ impl ConfidentialState {
         self.attestation_permits.clone()
     }
 
+    fn tls_registry(&self, peer_id: &str) -> anyhow::Result<Arc<PeerAttestationRegistry>> {
+        peer_attestation::validate_id(peer_id)?;
+        self.peer_registry
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("peer TLS requires peer attestation"))
+    }
+
+    fn peer_tls_provider(&self) -> anyhow::Result<Arc<rustls::crypto::CryptoProvider>> {
+        let provider = dynamo_runtime::tls_utils::crypto_provider();
+        dynamo_runtime::tls_utils::TlsPolicy {
+            confidential_mode: true,
+            fips_mode: self.policy.fips_mode,
+            allow_unvalidated_dev: false,
+        }
+        .check_provider(&provider)?;
+        Ok(provider)
+    }
+
+    fn check_peer_tls_fips(&self, is_fips: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(cfg!(feature = "fips") || self.policy.fips_mode) || is_fips,
+            "peer TLS config does not report FIPS mode"
+        );
+        Ok(())
+    }
+
+    pub fn peer_client_tls_config(
+        &self,
+        peer_id: String,
+        expected_role: PeerRole,
+    ) -> anyhow::Result<rustls::ClientConfig> {
+        let config = peer_tls::peer_client_tls_config(
+            self.tls_registry(&peer_id)?,
+            peer_id,
+            expected_role,
+            Arc::new(RotatingCertResolver(self.ring.clone())),
+            self.peer_tls_provider()?,
+        )?;
+        self.check_peer_tls_fips(config.fips())?;
+        Ok(config)
+    }
+
+    pub fn peer_server_tls_config(
+        &self,
+        peer_id: String,
+        expected_role: PeerRole,
+    ) -> anyhow::Result<rustls::ServerConfig> {
+        let config = peer_tls::peer_server_tls_config(
+            self.tls_registry(&peer_id)?,
+            peer_id,
+            expected_role,
+            self.cert_resolver(),
+            self.peer_tls_provider()?,
+        )?;
+        self.check_peer_tls_fips(config.fips())?;
+        Ok(config)
+    }
+
     /// The in-memory certificate resolver for the frontend TLS listener.
     pub fn cert_resolver(&self) -> Arc<dyn ResolvesServerCert> {
         Arc::new(RotatingCertResolver(self.ring.clone()))
@@ -642,6 +813,136 @@ mod tests {
                 .is_none()
         );
         assert!(prev.upgrade().is_none());
+    }
+
+    #[test]
+    fn peer_tls_requires_registry_and_peer_id() {
+        let check = |state: &ConfidentialState, id: &str, valid: bool| {
+            assert_eq!(
+                state
+                    .peer_client_tls_config(id.into(), PeerRole::Decode)
+                    .is_ok(),
+                valid
+            );
+            let server = state.peer_server_tls_config(id.into(), PeerRole::Prefill);
+            assert_eq!(server.is_ok(), valid);
+            if let Ok(config) = server {
+                assert_eq!(config.send_tls13_tickets, 0);
+                assert!(!config.session_storage.can_cache());
+            }
+        };
+        check(&test_support::mock_state(), "worker", false);
+        let mut policy = test_support::mock_policy();
+        policy.require_peer_attestation = true;
+        let identity = EnclaveIdentity::generate_for_policy(&policy).unwrap();
+        let state = ConfidentialState::try_new(policy, identity, Arc::new(MockAttestationProvider))
+            .unwrap();
+        check(&state, "", false);
+        check(&state, "   ", false);
+        check(&state, "worker", true);
+        for id in [" worker", "worker ", "bad\nid", &"x".repeat(129)] {
+            check(&state, id, false);
+        }
+    }
+
+    #[test]
+    fn peer_tls_requires_fips_provider_and_configs() {
+        let mut policy = test_support::mock_policy();
+        policy.require_peer_attestation = true;
+        let identity = EnclaveIdentity::generate_for_policy(&policy).unwrap();
+        policy.fips_mode = true;
+        let state = ConfidentialState::try_new(policy, identity, Arc::new(MockAttestationProvider))
+            .unwrap();
+        let client = state.peer_client_tls_config("worker".into(), PeerRole::Decode);
+        let server = state.peer_server_tls_config("worker".into(), PeerRole::Prefill);
+        if dynamo_runtime::tls_utils::crypto_provider().fips() {
+            assert!(client.unwrap().fips());
+            assert!(server.unwrap().fips());
+        } else {
+            assert!(client.unwrap_err().to_string().contains("FIPS"));
+            assert!(server.unwrap_err().to_string().contains("FIPS"));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_disabled_peer_settings_and_replay_downgrades() {
+        // Isolate the process environment from parallel tests.
+        use dynamo_runtime::config::environment_names::tcp_response_stream::tls as tcp_tls;
+        const CHILD: &str = "TEST_CONFIDENTIAL_STARTUP_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            if case == "ttl" {
+                assert!(ConfidentialState::from_env(true).unwrap().is_some());
+                return;
+            }
+            let expected = match case.as_str() {
+                "peer" => "require peer attestation",
+                "pins" => "peer_hardware_denied",
+                "url" => "DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET",
+                "plaintext" => "tls://",
+                "ca" => "NATS_TLS_CA_CERT_PATH",
+                _ => unreachable!(),
+            };
+            let err = ConfidentialState::from_env(true).unwrap_err();
+            let sync_expected = if matches!(case.as_str(), "plaintext" | "ca") {
+                "from_env_async"
+            } else {
+                expected
+            };
+            assert!(err.to_string().contains(sync_expected), "{err}");
+            let err = ConfidentialState::from_env_async(true).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!format!("{err:#}").contains("secret"));
+            return;
+        }
+        for case in ["peer", "plaintext", "ca", "url", "ttl", "pins"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact","confidential::tests::startup_rejects_disabled_peer_settings_and_replay_downgrades"])
+                .env_clear()
+                .env(CHILD,case)
+                .env(env::DYN_CONFIDENTIAL_MODE,"true")
+                .env(env::DYN_CONFIDENTIAL_ATTESTATION_MODE,"mock")
+                .env(env::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256,"ab".repeat(32))
+                .env(env::DYN_CONFIDENTIAL_IMAGE_DIGEST,format!("sha256:{}","cd".repeat(32)))
+                .env(env::DYN_CONFIDENTIAL_DEPLOYMENT_ID,"test")
+                .env(tcp_tls::DYN_TCP_TLS_CERT_PATH,"mock")
+                .env(tcp_tls::DYN_TCP_TLS_KEY_PATH,"mock")
+                .env(tcp_tls::DYN_TCP_TLS_CA_CERT_PATH,"mock");
+            match case {
+                "peer" => {
+                    child.env(env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX, "");
+                }
+                "ttl" => {
+                    child.env(env::DYN_CONFIDENTIAL_PEER_ATTESTATION_TTL_SECS, "60");
+                }
+                "pins" => {
+                    use aws_lc_rs::signature::{
+                        ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+                    };
+                    let key = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
+                    let hex = hex_lower(key.public_key().as_ref());
+                    child
+                        .env(env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION, "true")
+                        .env(env::DYN_CONFIDENTIAL_PEER_SNP_VCEK_PUBKEY_HEX, &hex)
+                        .env(env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX, &hex)
+                        .env(
+                            env::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS,
+                            "ab".repeat(48),
+                        );
+                }
+                _ => {
+                    if case != "url" {
+                        child.env(env::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET, "dynamo_replay_v1");
+                    }
+                    let scheme = if case == "plaintext" { "nats" } else { "tls" };
+                    child.env(
+                        env::DYN_CONFIDENTIAL_REPLAY_NATS_URL,
+                        format!("{scheme}://user:secret@localhost:4222"),
+                    );
+                }
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
     }
 
     #[test]

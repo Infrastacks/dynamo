@@ -169,6 +169,68 @@ pub struct SignedHardwareQuoteVerifier {
 }
 
 impl SignedHardwareQuoteVerifier {
+    /// Only a completely absent pin configuration selects the deny-all default.
+    pub fn from_env(hardware_mode: HardwareMode) -> anyhow::Result<Option<Self>> {
+        use dynamo_runtime::config::environment_names::confidential as env;
+        Self::parse_config(
+            hardware_mode,
+            super::optional_env(env::DYN_CONFIDENTIAL_PEER_SNP_VCEK_PUBKEY_HEX)?.as_deref(),
+            super::optional_env(env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX)?.as_deref(),
+            super::optional_env(env::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS)?.as_deref(),
+        )
+    }
+
+    fn parse_config(
+        mode: HardwareMode,
+        cpu: Option<&str>,
+        gpu: Option<&str>,
+        list: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        fn decode<const N: usize>(value: &str) -> anyhow::Result<[u8; N]> {
+            anyhow::ensure!(
+                value.len() == 2 * N && value.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected {} hex characters in peer configuration",
+                2 * N
+            );
+            let mut out = [0; N];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)?;
+            }
+            Ok(out)
+        }
+        fn key(value: &str) -> anyhow::Result<Vec<u8>> {
+            let bytes = decode::<97>(value)?;
+            anyhow::ensure!(
+                bytes[0] == 4
+                    && aws_lc_rs::signature::ParsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, bytes)
+                        .is_ok(),
+                "expected an uncompressed P-384 peer public key"
+            );
+            Ok(bytes.to_vec())
+        }
+        let (cpu, gpu, list) = match (cpu, gpu, list) {
+            (None, None, None) => return Ok(None),
+            (Some(cpu), Some(gpu), Some(list)) => (key(cpu)?, key(gpu)?, list),
+            _ => anyhow::bail!(
+                "peer verification requires both SNP VCEK and NRAS public keys and allowed SNP measurements"
+            ),
+        };
+        let mut measurements = Vec::new();
+        for entry in list.split(',') {
+            anyhow::ensure!(
+                measurements.len() < 64,
+                "at most 64 SNP measurements are allowed"
+            );
+            let measurement = decode::<48>(entry.trim())?;
+            anyhow::ensure!(
+                !measurements.contains(&measurement),
+                "duplicate SNP measurement"
+            );
+            measurements.push(measurement);
+        }
+        Ok(Some(Self::new(cpu, gpu, mode, measurements)?))
+    }
+
     pub fn new(
         snp_vcek_p384_sec1: Vec<u8>,
         nras_p384_sec1: Vec<u8>,
@@ -308,6 +370,14 @@ impl SignedHardwareQuoteVerifier {
 
 impl PeerEvidenceVerifier for SignedHardwareQuoteVerifier {
     fn check_policy(&self, policy: &PeerEnclavePolicy) -> Result<(), PeerReject> {
+        if !matches!(
+            self.hardware_mode,
+            HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
+        ) || !policy.required_hardware_modes.contains(&self.hardware_mode)
+            || (policy.require_blackwell_tee_io && self.hardware_mode != HardwareMode::BlackwellCc)
+        {
+            return Err(PeerReject::HardwareDenied);
+        }
         // Neither signed report in this profile attests FIPS mode.
         if policy.require_fips {
             return Err(PeerReject::FipsRequired);
@@ -349,8 +419,11 @@ impl RegistryState {
     }
 }
 
-fn validate_id(peer_id: &str) -> Result<(), PeerReject> {
-    if !(1..=128).contains(&peer_id.len()) || !peer_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+pub(super) fn validate_id(peer_id: &str) -> Result<(), PeerReject> {
+    if peer_id.trim() != peer_id
+        || !(1..=128).contains(&peer_id.len())
+        || !peer_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
         return Err(PeerReject::InvalidId);
     }
     Ok(())
@@ -720,6 +793,62 @@ pub(super) mod tests {
         let bundle = challenge(&source, &registry, "p", now);
         admit(&registry, "p", &bundle, now).unwrap();
         (Arc::new(registry), source.identity().certified_key())
+    }
+
+    #[test]
+    fn hardware_env_requires_complete_valid_pins() {
+        use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let key = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
+        let hex = super::super::hex_lower(key.public_key().as_ref());
+        let k = Some(hex.as_str());
+        let measurement = "ab".repeat(48);
+        let m = Some(measurement.as_str());
+        let parse = |a: Option<&str>, b: Option<&str>, c: Option<&str>| {
+            SignedHardwareQuoteVerifier::parse_config(HardwareMode::BlackwellCc, a, b, c)
+        };
+        assert!(parse(None, None, None).unwrap().is_none());
+        for (a, b, c) in [
+            (k, None, None),
+            (None, k, None),
+            (None, None, m),
+            (k, k, None),
+            (k, None, m),
+            (None, k, m),
+        ] {
+            assert!(parse(a, b, c).is_err());
+        }
+        for bad in [
+            "".into(),
+            "04".into(),
+            "zz".repeat(97),
+            format!("02{}", &hex[2..]),
+            format!("04{}", "00".repeat(96)),
+        ] {
+            assert!(parse(Some(&bad), k, m).is_err());
+            assert!(parse(k, Some(&bad), m).is_err());
+        }
+        for bad in [
+            "".into(),
+            "00".into(),
+            "gg".repeat(48),
+            format!("{measurement},"),
+            format!("{measurement}, {}", measurement.to_uppercase()),
+        ] {
+            assert!(parse(k, k, Some(&bad)).is_err());
+        }
+        let list = (0..64)
+            .map(|i| format!(" {i:096x} "))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse(k, k, Some(&list))
+                .unwrap()
+                .unwrap()
+                .allowed_snp_measurements
+                .len(),
+            64
+        );
+        assert!(parse(k, k, Some(&format!("{list},{measurement}"))).is_err());
     }
 
     #[test]

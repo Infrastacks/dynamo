@@ -95,7 +95,7 @@ impl FrontendInput for HttpInput {
     }
 
     async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
-        let http_service = build_http_service(&mut host)?;
+        let http_service = build_http_service(&mut host).await?;
         if host.models_are_discovered() {
             // Enable and disable routes as models come and go. Subscribe before the
             // first look at the catalog, so no change between the two is missed.
@@ -151,7 +151,7 @@ pub async fn run_with_frontend_route_extensions(
         .await
 }
 
-fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService> {
+async fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService> {
     let local_model = host.config();
     let mut builder = service_v2::HttpService::builder().port(local_model.http_port());
     if let Some(http_host) = local_model.http_host() {
@@ -169,12 +169,14 @@ fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService>
     let system_routes = host
         .take_system_routes()
         .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-    builder.build_hosted(
-        host.frontend(),
-        host.tls_acceptor(),
-        client_ca.as_deref(),
-        system_routes,
-    )
+    builder
+        .build_hosted(
+            host.frontend(),
+            host.tls_acceptor(),
+            client_ca.as_deref(),
+            system_routes,
+        )
+        .await
 }
 
 #[cfg(test)]

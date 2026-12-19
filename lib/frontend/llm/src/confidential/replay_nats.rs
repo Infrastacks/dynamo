@@ -18,6 +18,63 @@ use super::{hex_lower, identity::sha256};
 // 300 s request lifetime + 60 s future skew + 60 s for cross-replica clock drift.
 const REPLAY_BUCKET_MAX_AGE: Duration = Duration::from_secs(420);
 
+fn validate_bucket(bucket: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        super::guardrails::is_authoritative_id(bucket),
+        "invalid DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET: expected 1-64 ASCII letters, digits, underscores or hyphens"
+    );
+    Ok(())
+}
+
+pub(super) async fn connect(bucket: &str) -> anyhow::Result<NatsKvReplayStore> {
+    use anyhow::Context;
+    use dynamo_runtime::config::environment_names::{confidential as env, nats};
+    use dynamo_runtime::transports::nats::ClientOptions;
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    validate_bucket(bucket)?;
+    let url = match super::optional_env(env::DYN_CONFIDENTIAL_REPLAY_NATS_URL)? {
+        Some(url) => url,
+        None => super::optional_env(nats::NATS_SERVER)?
+            .context("NATS replay requires a tls:// server")?,
+    };
+    anyhow::ensure!(
+        url.starts_with("tls://"),
+        "NATS replay requires a tls:// URL"
+    );
+    let ca = super::optional_env(nats::tls::NATS_TLS_CA_CERT_PATH)?
+        .filter(|path| !path.trim().is_empty())
+        .context("NATS replay requires NATS_TLS_CA_CERT_PATH")?;
+    let options = ClientOptions::builder()
+        .server(url)
+        .tls_ca_cert_path(Some(ca.into()))
+        .tls_insecure(false)
+        .startup_connect_timeout(LIMIT)
+        .build()
+        .map_err(|_| anyhow::anyhow!("invalid NATS replay client options"))?;
+    let client = timeout(LIMIT, options.connect())
+        .await
+        .context("NATS replay connection timed out")?
+        .map_err(redacted_connect_error)?;
+    let store = timeout(LIMIT, ensure_replay_bucket(client.jetstream(), bucket))
+        .await
+        .context("NATS replay bucket setup timed out")?
+        .map_err(|err| anyhow::anyhow!("NATS replay bucket setup failed: {:?}", err.kind()))?;
+    Ok(NatsKvReplayStore::new(store))
+}
+
+// Never forward the source chain, which can include server userinfo or credentials.
+fn redacted_connect_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(err) = error.downcast_ref::<async_nats::ConnectError>() {
+        anyhow::anyhow!("NATS replay connection failed: {:?}", err.kind())
+    } else if let Some(err) = error.downcast_ref::<std::io::Error>() {
+        anyhow::anyhow!("NATS replay connection failed: {:?}", err.kind())
+    } else {
+        anyhow::anyhow!("NATS replay connection failed: client configuration")
+    }
+}
+
 /// Create the bucket or open it with matching settings. JetStream KV uses
 /// DiscardNew, so a full bucket rejects writes instead of evicting live IDs.
 pub async fn ensure_replay_bucket(
@@ -114,6 +171,40 @@ impl AsyncReplayStore for NatsKvReplayStore {
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::Mutex};
+
+    #[test]
+    fn connection_errors_keep_only_the_kind() {
+        let error = async_nats::ConnectError::with_source(
+            async_nats::ConnectErrorKind::Authentication,
+            "tls://user:secret@localhost",
+        );
+        let redacted = redacted_connect_error(anyhow::Error::new(error).context("secret"));
+        assert_eq!(
+            format!("{redacted:#}"),
+            "NATS replay connection failed: Authentication"
+        );
+    }
+
+    #[test]
+    fn replay_bucket_names_are_bounded_ascii_ids() {
+        for name in [
+            "",
+            "..",
+            "*",
+            ">",
+            "a b",
+            "a.b",
+            "a/b",
+            "a\n",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(validate_bucket(name).is_err());
+        }
+        for name in ["dynamo_replay_v1", "confidential-replay", &"x".repeat(64)] {
+            validate_bucket(name).unwrap();
+        }
+    }
 
     #[derive(Default)]
     struct FakeKv(Mutex<HashSet<String>>);

@@ -1683,7 +1683,7 @@ impl HttpServiceConfigBuilder {
     /// config, route extensions, discovery, the cancel token, the runtime and its
     /// metrics and discovery, the namespace, and the RL and admin settings. Set
     /// them on the host.
-    pub(crate) fn build_hosted(
+    pub(crate) async fn build_hosted(
         self,
         frontend: Arc<FrontendHandle>,
         tls: Option<TlsAcceptor>,
@@ -1691,7 +1691,9 @@ impl HttpServiceConfigBuilder {
         system_routes: SystemRoutes,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        // Confidential mode serves TLS with the enclave identity.
+        let confidential = ConfidentialState::from_env_async(true).await?;
+        let built = Self::build_transport(&config, &frontend, system_routes, confidential)?;
         let tls = match built.state.confidential() {
             Some(confidential) => {
                 let mut config = confidential_tls_config(confidential, client_ca)?;
@@ -1710,6 +1712,7 @@ impl HttpServiceConfigBuilder {
         })
     }
 
+    /// Shared NATS replay requires the async hosted HTTP frontend.
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
         let core = FrontendCore::new(FrontendCoreConfig {
@@ -1724,7 +1727,12 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+        let mut built = Self::build_transport(
+            &config,
+            &frontend,
+            system_routes,
+            ConfidentialState::from_env(true)?,
+        )?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1793,6 +1801,7 @@ impl HttpServiceConfigBuilder {
         config: &HttpServiceConfig,
         frontend: &FrontendHandle,
         embedded_system: SystemRoutes,
+        confidential: Option<Arc<ConfidentialState>>,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1807,9 +1816,6 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
-        // Confidential mode always serves TLS with its ephemeral identity, so the
-        // client-facing listener is never plaintext.
-        let confidential = ConfidentialState::from_env(true)?;
         if confidential.is_some() && (config.enable_rl || env_is_truthy("DYN_ENABLE_RL")) {
             anyhow::bail!(
                 "RL worker discovery serves plaintext HTTP and is not allowed in confidential mode"
