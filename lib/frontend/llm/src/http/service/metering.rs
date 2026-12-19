@@ -30,9 +30,9 @@ pub struct MeteringRecord {
     pub org_id: Option<String>,
     pub input_tokens: usize,
     pub output_tokens: usize,
-    pub ttft_ms: Option<f64>,
-    pub itl_ms: Option<f64>,
-    pub duration_ms: f64,
+    pub ttft_ms: Option<u64>,
+    pub itl_ms: Option<u64>,
+    pub duration_ms: u64,
     pub status: String,
     /// Unix epoch milliseconds.
     pub timestamp: u64,
@@ -428,15 +428,27 @@ impl dynamo_metrics::request::ResponseObserver for MeteringGuard {
     }
 }
 
+fn round_ms(ms: f64) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else {
+        ms.round().min(i32::MAX as f64) as u64
+    }
+}
+
 impl Drop for MeteringGuard {
     fn drop(&mut self) {
-        let duration_ms = self.start_time.elapsed().as_secs_f64() * 1000.0;
+        let duration_ms = self
+            .start_time
+            .elapsed()
+            .as_millis()
+            .min(i32::MAX as u128) as u64;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let ttft_ms = self.ttft_ms.lock().ok().and_then(|g| *g);
+        let ttft_ms = self.ttft_ms.lock().ok().and_then(|g| *g).map(round_ms);
         let status = self
             .status
             .lock()
@@ -590,9 +602,9 @@ mod tests {
                 org_id: Some("org_123".to_string()),
                 input_tokens: 128,
                 output_tokens: 64,
-                ttft_ms: Some(42.0),
-                itl_ms: Some(7.5),
-                duration_ms: 512.0,
+                ttft_ms: Some(42),
+                itl_ms: Some(8),
+                duration_ms: 512,
                 status: "ok".to_string(),
                 confidential_proof: None,
                 timestamp: 1_750_000_000_000,
@@ -610,7 +622,19 @@ mod tests {
         );
         assert_eq!(value["records"][0]["inputTokens"], 128);
         assert_eq!(value["records"][0]["outputTokens"], 64);
-        assert_eq!(value["records"][0]["durationMs"], 512.0);
+        assert_eq!(value["records"][0]["ttftMs"], 42);
+        assert_eq!(value["records"][0]["itlMs"], 8);
+        assert_eq!(value["records"][0]["durationMs"], 512);
         assert_eq!(value["records"][0]["status"], "ok");
+    }
+
+    #[test]
+    fn round_ms_produces_control_plane_safe_integers() {
+        assert_eq!(round_ms(42.7), 43);
+        assert_eq!(round_ms(0.4), 0);
+        assert_eq!(round_ms(-5.0), 0);
+        assert_eq!(round_ms(f64::NAN), 0);
+        assert_eq!(round_ms(f64::INFINITY), 0);
+        assert_eq!(round_ms((i32::MAX as f64) * 2.0), i32::MAX as u64);
     }
 }
