@@ -22,7 +22,7 @@ concurrency:
 env:
   CUDA_VERSION: '13.0'
   IMAGE_REPO: ghcr.io/infrastacks/dynamo-vllm-runtime
-  IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.1.0-t4
+  IMAGE_TAG: ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
 
 jobs:
   build:
@@ -49,15 +49,6 @@ jobs:
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955  # v4.3.0
         with:
           lfs: true
-
-      - name: Docker Login
-        uses: ./.github/actions/docker-login
-        with:
-          aws_default_region: ${{ secrets.AWS_DEFAULT_REGION }}
-          aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
-          azure_acr_hostname: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          azure_acr_user: ${{ secrets.AZURE_ACR_USER }}
-          azure_acr_password: ${{ secrets.AZURE_ACR_PASSWORD }}
 
       - name: GHCR Login
         shell: bash
