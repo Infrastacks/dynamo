@@ -30,8 +30,9 @@ pub mod receipts;
 #[cfg(test)]
 mod test_vectors;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 use dynamo_runtime::config::environment_names::confidential as env;
@@ -164,11 +165,50 @@ fn parse_tenant_hmac_key(value: &str) -> anyhow::Result<aws_lc_rs::hmac::Key> {
     ))
 }
 
+struct PreviousEpoch {
+    identity: Arc<EnclaveIdentity>,
+    expires_at_ms: i64,
+    deadline: tokio::time::Instant,
+}
+
+impl PreviousEpoch {
+    // A wall clock rollback must never extend the acceptance window.
+    fn expired(&self, now_ms: i64) -> bool {
+        now_ms >= self.expires_at_ms || tokio::time::Instant::now() >= self.deadline
+    }
+}
+
+struct EnclaveKeyRing {
+    current: Arc<EnclaveIdentity>,
+    previous: Option<PreviousEpoch>,
+}
+
+#[derive(Clone)]
+struct RotatingCertResolver(Arc<RwLock<EnclaveKeyRing>>);
+
+impl std::fmt::Debug for RotatingCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RotatingCertResolver")
+    }
+}
+
+impl ResolvesServerCert for RotatingCertResolver {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let current = self.0.read().ok()?.current.clone();
+        Some(current.certified_key())
+    }
+}
+
 /// Live confidential-mode state: the validated policy, the ephemeral identity,
 /// and the hardware evidence source.
 pub struct ConfidentialState {
     policy: ConfidentialPolicy,
-    identity: EnclaveIdentity,
+    ring: Arc<RwLock<EnclaveKeyRing>>,
+    // Only rotators contend here. Readers never wait for key generation.
+    rotation: Mutex<()>,
     provider: Arc<dyn AttestationProvider>,
     attestation_permits: Arc<Semaphore>,
     tenant_hmac_key: Option<aws_lc_rs::hmac::Key>,
@@ -181,7 +221,7 @@ impl std::fmt::Debug for ConfidentialState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfidentialState")
             .field("policy", &self.policy)
-            .field("identity", &self.identity)
+            .field("identity", &self.identity())
             .field("provider", &self.provider)
             .field(
                 "tenant_hmac_key_configured",
@@ -217,7 +257,11 @@ impl ConfidentialState {
             .transpose()?;
         Ok(Self {
             policy,
-            identity,
+            ring: Arc::new(RwLock::new(EnclaveKeyRing {
+                current: Arc::new(identity),
+                previous: None,
+            })),
+            rotation: Mutex::new(()),
             provider,
             attestation_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTATIONS)),
             tenant_hmac_key: None,
@@ -243,7 +287,7 @@ impl ConfidentialState {
             return Ok(None);
         }
         let flags = ConfidentialRuntimeFlags::from_env(external_tls_enabled);
-        let features = ConfidentialFeatureConfig::from_env();
+        let features = ConfidentialFeatureConfig::from_env()?;
         let Some(policy) = validate_confidential_startup_with_features(&config, &features, &flags)?
         else {
             return Ok(None);
@@ -280,19 +324,144 @@ impl ConfidentialState {
             signed_receipts = features.require_signed_receipts,
             pq_receipts = features.require_pq_receipts,
             guardrail_mode = features.guardrail.as_ref().map(|g| g.mode.as_str()),
+            key_rotation_interval_secs = features.key_rotation_interval_secs,
+            key_overlap_secs = features.key_overlap_secs,
             "confidential mode active"
         );
         let mut state = Self::try_new(policy, identity, provider)?;
         state.tenant_hmac_key = tenant_hmac_key;
-        Ok(Some(Arc::new(state)))
+        let state = Arc::new(state);
+        if state.policy.features.key_rotation_interval_secs.is_some() {
+            tokio::runtime::Handle::try_current()?;
+            state.spawn_key_rotation_task();
+        }
+        Ok(Some(state))
     }
 
     pub fn policy(&self) -> &ConfidentialPolicy {
         &self.policy
     }
 
-    pub fn identity(&self) -> &EnclaveIdentity {
-        &self.identity
+    pub fn identity(&self) -> Arc<EnclaveIdentity> {
+        self.ring.read().unwrap().current.clone()
+    }
+
+    /// Snapshot under one guard. Release any evicted private keys outside the lock.
+    fn snapshot(&self, now_ms: i64) -> (Arc<EnclaveIdentity>, Option<Arc<EnclaveIdentity>>) {
+        loop {
+            let ring = self.ring.read().unwrap();
+            let now = now_ms.max(middleware::now_ms());
+            match ring.previous.as_ref() {
+                Some(prev) if prev.expired(now) => {
+                    drop(ring);
+                    Self::purge_at(&self.ring, now);
+                }
+                previous => return (ring.current.clone(), previous.map(|p| p.identity.clone())),
+            }
+        }
+    }
+
+    fn attestation_snapshot(&self) -> (Arc<EnclaveIdentity>, Option<String>) {
+        let (current, previous) = self.snapshot(middleware::now_ms());
+        (current, previous.map(|id| id.binding_hex().to_owned()))
+    }
+
+    pub fn resolve_identity_for_binding(
+        &self,
+        binding_hex: &str,
+        now_ms: i64,
+    ) -> Option<Arc<EnclaveIdentity>> {
+        let (current, previous) = self.snapshot(now_ms);
+        std::iter::once(current)
+            .chain(previous)
+            .find(|id| id.binding_hex().eq_ignore_ascii_case(binding_hex))
+    }
+
+    fn purge_at(ring: &RwLock<EnclaveKeyRing>, now: i64) -> bool {
+        let mut ring = ring.write().unwrap();
+        if ring.previous.as_ref().is_some_and(|p| p.expired(now)) {
+            let expired = ring.previous.take();
+            drop(ring);
+            drop(expired);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn purge_expired_previous(&self) -> bool {
+        Self::purge_at(&self.ring, middleware::now_ms())
+    }
+
+    pub fn rotate_identity(&self) -> anyhow::Result<u64> {
+        let _rotation = self
+            .rotation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("rotation lock poisoned"))?;
+        let new_epoch = self
+            .identity()
+            .key_epoch()
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("epoch exhausted"))?;
+        let mut next = EnclaveIdentity::generate_for_policy(&self.policy)?;
+        let now = middleware::now_ms();
+        next.set_epoch(new_epoch, now);
+        let next = Arc::new(next);
+        let overlap = Duration::from_secs(self.policy.features.key_overlap_secs);
+        let deadline = tokio::time::Instant::now()
+            .checked_add(overlap)
+            .ok_or_else(|| anyhow::anyhow!("overlap deadline overflow"))?;
+        let previous_expires_at_ms = now
+            .checked_add(i64::try_from(overlap.as_millis())?)
+            .ok_or_else(|| anyhow::anyhow!("overlap deadline overflow"))?;
+        let evicted = {
+            let mut ring = self.ring.write().unwrap();
+            let identity = std::mem::replace(&mut ring.current, next.clone());
+            ring.previous.replace(PreviousEpoch {
+                identity,
+                expires_at_ms: previous_expires_at_ms,
+                deadline,
+            })
+        };
+        drop(evicted);
+        // Manual rotations in a runtime also get a purge timer. An older
+        // timer must recheck the currently installed slot before eviction.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let ring = Arc::downgrade(&self.ring);
+            runtime.spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                if let Some(ring) = ring.upgrade() {
+                    Self::purge_at(&ring, middleware::now_ms());
+                }
+            });
+        }
+        tracing::info!(
+            new_epoch,
+            enclave_binding = next.binding_hex(),
+            previous_expires_at_ms,
+            "rotated enclave identity"
+        );
+        Ok(new_epoch)
+    }
+
+    pub fn spawn_key_rotation_task(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let interval = Duration::from_secs(self.policy.features.key_rotation_interval_secs?);
+        let weak = Arc::downgrade(self);
+        Some(tokio::spawn(async move {
+            let mut ticks =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(state) = weak.upgrade() else { break };
+                if !matches!(
+                    tokio::task::spawn_blocking(move || state.rotate_identity()).await,
+                    Ok(Ok(_))
+                ) {
+                    tracing::error!("enclave key rotation failed");
+                }
+            }
+        }))
     }
 
     pub fn provider(&self) -> &Arc<dyn AttestationProvider> {
@@ -326,7 +495,7 @@ impl ConfidentialState {
 
     /// The in-memory certificate resolver for the frontend TLS listener.
     pub fn cert_resolver(&self) -> Arc<dyn ResolvesServerCert> {
-        self.identity.cert_resolver()
+        Arc::new(RotatingCertResolver(self.ring.clone()))
     }
 
     /// Replace any client-chosen cache salt with the server-derived salt for
@@ -340,7 +509,7 @@ impl ConfidentialState {
         enforce_confidential_cache_salt(
             nvext,
             authenticated_tenant_id(headers, self.tenant_hmac_key.as_ref()),
-            self.identity.cache_salt_hmac_key(),
+            self.identity().cache_salt_hmac_key(),
         )
     }
 }
@@ -379,6 +548,76 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_rotation_waits_one_full_interval() {
+        let mut state = test_support::mock_state();
+        let features = &mut Arc::get_mut(&mut state).unwrap().policy.features;
+        features.key_rotation_interval_secs = Some(60);
+        features.key_overlap_secs = 30;
+        let task = state.spawn_key_rotation_task().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(state.identity().key_epoch(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.identity().key_epoch() == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.identity().key_epoch(), 2);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_purges_even_when_wall_clock_lags() {
+        let state = test_support::mock_state();
+        state.rotate_identity().unwrap();
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(state.ring.read().unwrap().previous.is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(state.ring.read().unwrap().previous.is_none());
+    }
+
+    #[test]
+    fn concurrent_rotations_are_serialized() {
+        let state = test_support::mock_state();
+        assert!(state.spawn_key_rotation_task().is_none());
+        let old = state.identity();
+        let other = state.clone();
+        let worker = std::thread::spawn(move || other.rotate_identity().unwrap());
+        let mut epochs = [state.rotate_identity().unwrap(), worker.join().unwrap()];
+        epochs.sort();
+        assert_eq!(epochs, [2, 3]);
+        assert_eq!(state.identity().key_epoch(), 3);
+        assert!(
+            state
+                .resolve_identity_for_binding(old.binding_hex(), middleware::now_ms())
+                .is_none()
+        );
+        let (prev, deadline) = {
+            let ring = state.ring.read().unwrap();
+            let p = ring.previous.as_ref().unwrap();
+            (Arc::downgrade(&p.identity), p.expires_at_ms)
+        };
+        let binding = prev.upgrade().unwrap().binding_hex().to_owned();
+        assert!(
+            state
+                .resolve_identity_for_binding(&binding, deadline - 1)
+                .is_some()
+        );
+        assert!(
+            state
+                .resolve_identity_for_binding(&binding, deadline)
+                .is_none()
+        );
+        assert!(prev.upgrade().is_none());
+    }
 
     #[test]
     fn hex_roundtrip() {

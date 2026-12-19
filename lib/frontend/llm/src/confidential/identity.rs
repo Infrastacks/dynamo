@@ -424,6 +424,8 @@ impl IdentityOptions {
 
 /// The ephemeral enclave identity. Debug output carries public values only.
 pub struct EnclaveIdentity {
+    key_epoch: u64,
+    rotated_at_ms: i64,
     cert_pem: String,
     tls_spki_der: Vec<u8>,
     certified_key: Arc<CertifiedKey>,
@@ -581,6 +583,8 @@ impl EnclaveIdentity {
         })?;
 
         Ok(Self {
+            key_epoch: 1,
+            rotated_at_ms: super::middleware::now_ms(),
             cert_pem: cert.pem(),
             tls_spki_der,
             certified_key: Arc::new(certified_key),
@@ -594,6 +598,20 @@ impl EnclaveIdentity {
             binding_hex: hex_lower(&binding),
             binding,
         })
+    }
+
+    pub fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
+    pub fn rotated_at_ms(&self) -> i64 {
+        self.rotated_at_ms
+    }
+    pub(super) fn set_epoch(&mut self, epoch: u64, now: i64) {
+        self.key_epoch = epoch;
+        self.rotated_at_ms = now;
+    }
+    pub(super) fn certified_key(&self) -> Arc<CertifiedKey> {
+        self.certified_key.clone()
     }
 
     /// PEM of the self-signed TLS certificate.
@@ -787,9 +805,9 @@ mod tests {
         use dynamo_runtime::tls_utils::{
             ServerCertSource, ServerTlsOptions, TlsPolicy, server_tls_config_with_options,
         };
-        let identity = EnclaveIdentity::generate(&MANIFEST, &IMAGE).unwrap();
+        let state = crate::confidential::test_support::mock_state();
         let server = server_tls_config_with_options(ServerTlsOptions {
-            cert_source: ServerCertSource::Resolver(identity.cert_resolver()),
+            cert_source: ServerCertSource::Resolver(state.cert_resolver()),
             client_ca_cert_path: None,
             policy: TlsPolicy {
                 fips_mode: false,
@@ -799,43 +817,51 @@ mod tests {
         })
         .unwrap();
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(identity.certified_key.cert[0].clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(
-            dynamo_runtime::tls_utils::crypto_provider(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let server = Arc::new(server);
+        for epoch in 1..=2 {
+            if epoch == 2 {
+                state.rotate_identity().unwrap();
+            }
+            let identity = state.identity();
+            assert_eq!(identity.key_epoch(), epoch);
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(identity.certified_key.cert[0].clone()).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(
+                dynamo_runtime::tls_utils::crypto_provider(),
+            )
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
 
-        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
-        let name = rustls::pki_types::ServerName::try_from(CERT_SUBJECT).unwrap();
-        let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
-        for _ in 0..16 {
-            let mut buf = Vec::new();
-            while client.wants_write() {
-                client.write_tls(&mut buf).unwrap();
+            let mut server = rustls::ServerConnection::new(server.clone()).unwrap();
+            let name = rustls::pki_types::ServerName::try_from(CERT_SUBJECT).unwrap();
+            let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+            for _ in 0..16 {
+                let mut buf = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut buf).unwrap();
+                }
+                if !buf.is_empty() {
+                    server.read_tls(&mut buf.as_slice()).unwrap();
+                    server.process_new_packets().unwrap();
+                }
+                let mut buf = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut buf).unwrap();
+                }
+                if !buf.is_empty() {
+                    client.read_tls(&mut buf.as_slice()).unwrap();
+                    client.process_new_packets().unwrap();
+                }
+                if !client.is_handshaking() && !server.is_handshaking() {
+                    break;
+                }
             }
-            if !buf.is_empty() {
-                server.read_tls(&mut buf.as_slice()).unwrap();
-                server.process_new_packets().unwrap();
-            }
-            let mut buf = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut buf).unwrap();
-            }
-            if !buf.is_empty() {
-                client.read_tls(&mut buf.as_slice()).unwrap();
-                client.process_new_packets().unwrap();
-            }
-            if !client.is_handshaking() && !server.is_handshaking() {
-                break;
-            }
+            assert!(!client.is_handshaking());
+            let peer = client.peer_certificates().unwrap();
+            assert_eq!(peer[0], identity.certified_key.cert[0]);
         }
-        assert!(!client.is_handshaking());
-        let peer = client.peer_certificates().unwrap();
-        assert_eq!(peer[0], identity.certified_key.cert[0]);
     }
 }
 

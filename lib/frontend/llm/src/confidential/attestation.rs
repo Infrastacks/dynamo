@@ -51,10 +51,24 @@ pub struct HardwareAttestationEvidence {
     pub report_data_hash: String,
 }
 
+fn default_key_epoch() -> u64 {
+    1
+}
+
 /// The response body of `GET /.well-known/attestation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttestationBundle {
+    /// Advisory monotonic key-rotation epoch (starts at 1). Not hashed into the
+    /// v1–v4 hardware binding; clients must verify `evidence.report_data_hash`
+    /// and treat `key_epoch` as a refresh hint rather than a hard monotonicity gate.
+    #[serde(default = "default_key_epoch")]
+    pub key_epoch: u64,
+    /// Advisory previous enclave binding hex during an active overlap window.
+    /// Not hashed into the v1–v4 hardware binding; clients pin verified bindings
+    /// from earlier attested bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_enclave_binding: Option<String>,
     pub schema_version: String,
     pub confidential_mode: bool,
     pub fips_mode: bool,
@@ -404,7 +418,7 @@ pub fn build_attestation_bundle(
     state: &ConfidentialState,
     nonce: [u8; 32],
 ) -> Result<AttestationBundle, EvidenceError> {
-    let identity = state.identity();
+    let (identity, previous_enclave_binding) = state.attestation_snapshot();
     let policy = state.policy();
     let report_data_hash = compute_report_data_hash(identity.binding(), &nonce);
     let evidence = state.provider().collect(&report_data_hash)?;
@@ -413,6 +427,8 @@ pub fn build_attestation_bundle(
     let options = identity.options();
     let guardrail = options.guardrail.as_ref();
     Ok(AttestationBundle {
+        key_epoch: identity.key_epoch(),
+        previous_enclave_binding,
         schema_version: SCHEMA_VERSION.to_string(),
         confidential_mode: true,
         fips_mode: dynamo_runtime::tls_utils::crypto_provider().fips(),
@@ -625,6 +641,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rotation_during_evidence_collection_keeps_the_original_snapshot() {
+        #[derive(Debug)]
+        struct RotateOnCollect(std::sync::Weak<ConfidentialState>);
+        impl AttestationProvider for RotateOnCollect {
+            fn hardware_mode(&self) -> HardwareMode {
+                HardwareMode::Mock
+            }
+            fn gpu_evidence_available(&self) -> bool {
+                true
+            }
+            fn collect(&self, hash: &[u8; 32]) -> Result<CollectedEvidence, EvidenceError> {
+                self.0.upgrade().unwrap().rotate_identity().unwrap();
+                MockAttestationProvider.collect(hash)
+            }
+        }
+        let state = Arc::new_cyclic(|weak| {
+            let mut policy = mock_policy();
+            policy.features.cluster_id = Some("cluster".into());
+            policy.features.deployment_id = Some("deployment".into());
+            policy.features.require_signed_receipts = true;
+            policy.features.require_pq_hpke = true;
+            let identity = EnclaveIdentity::generate_for_policy(&policy).unwrap();
+            ConfidentialState::new(policy, identity, Arc::new(RotateOnCollect(weak.clone())))
+        });
+        let first = state.identity();
+        let bundle = build_attestation_bundle(&state, [7; 32]).unwrap();
+        assert_eq!(state.identity().key_epoch(), 2);
+        assert_eq!(bundle.key_epoch, 1);
+        assert!(bundle.previous_enclave_binding.is_none());
+        assert_eq!(bundle.tls_cert_pem, first.tls_cert_pem());
+        assert_eq!(
+            bundle.hpke_public_key_base64,
+            first.hpke_public_key_base64()
+        );
+        assert_eq!(
+            bundle.pq_hpke_public_key_base64.unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .encode(first.pq_hpke_key().unwrap().public_key())
+        );
+        assert_eq!(
+            bundle.evidence.report_data_hash,
+            hex_lower(&compute_report_data_hash(first.binding(), &[7; 32]))
+        );
+    }
+
+    #[test]
+    fn bundle_tracks_epoch_and_expiry() {
+        let state = mock_state();
+        let old = state.identity();
+        let mut legacy =
+            serde_json::to_value(build_attestation_bundle(&state, [1; 32]).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("keyEpoch");
+        assert_eq!(
+            serde_json::from_value::<AttestationBundle>(legacy)
+                .unwrap()
+                .key_epoch,
+            1
+        );
+        state.rotate_identity().unwrap();
+        let current = state.identity();
+        let bundle = build_attestation_bundle(&state, [2; 32]).unwrap();
+        assert_eq!(bundle.key_epoch, 2);
+        assert_eq!(
+            bundle.previous_enclave_binding.as_deref(),
+            Some(old.binding_hex())
+        );
+        assert_eq!(bundle.tls_cert_pem, current.tls_cert_pem());
+        assert_eq!(
+            bundle.hpke_public_key_base64,
+            current.hpke_public_key_base64()
+        );
+        assert_eq!(
+            bundle.evidence.report_data_hash,
+            hex_lower(&compute_report_data_hash(current.binding(), &[2; 32]))
+        );
+        state
+            .ring
+            .write()
+            .unwrap()
+            .previous
+            .as_mut()
+            .unwrap()
+            .expires_at_ms = 0;
+        assert!(
+            build_attestation_bundle(&state, [3; 32])
+                .unwrap()
+                .previous_enclave_binding
+                .is_none()
+        );
+        assert!(!state.purge_expired_previous());
+    }
+
     fn state_with(provider: Arc<dyn AttestationProvider>) -> Arc<ConfidentialState> {
         let identity = EnclaveIdentity::generate(&MANIFEST, &IMAGE).unwrap();
         Arc::new(ConfidentialState::new(mock_policy(), identity, provider))
@@ -694,6 +803,7 @@ mod tests {
                 "hpkePublicKeyBase64",
                 "imageDigest",
                 "issuedAt",
+                "keyEpoch",
                 "kvOffloadMode",
                 "modelManifestSha256",
                 "schemaVersion",
@@ -741,7 +851,8 @@ mod tests {
     fn report_data_hash_verifies_from_published_fields() {
         let state = mock_state();
         let bundle = build_attestation_bundle(&state, [0x44; 32]).unwrap();
-        let spki = state.identity().tls_spki_der();
+        let identity = state.identity();
+        let spki = identity.tls_spki_der();
         assert_eq!(bundle.tls_spki_sha256, hex_lower(&sha256(spki)));
 
         let hpke: [u8; 32] = base64::engine::general_purpose::STANDARD
@@ -840,8 +951,8 @@ mod tests {
         .unwrap();
         let g_manifest =
             decode_lower_hex_32(bundle.guardrail_manifest_sha256.as_deref().unwrap()).unwrap();
-        let mut inputs =
-            BindingInputs::v1(state.identity().tls_spki_der(), &hpke, &manifest, &image);
+        let identity = state.identity();
+        let mut inputs = BindingInputs::v1(identity.tls_spki_der(), &hpke, &manifest, &image);
         inputs.deployment_id = bundle.deployment_id.as_deref();
         inputs.cluster_id = bundle.cluster_id.as_deref();
         inputs.guardrail = Some(GuardrailBinding {

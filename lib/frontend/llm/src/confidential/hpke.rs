@@ -50,6 +50,7 @@ pub const HPKE_MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub const HPKE_MAX_STREAM_CHUNKS: u64 = 1_000_000;
 pub const HPKE_HEADER_VERSION: &str = "x-infrastacks-hpke-version";
 pub const HPKE_HEADER_STREAM: &str = "x-infrastacks-hpke-stream";
+pub const HPKE_HEADER_KEY_EPOCH: &str = "x-infrastacks-key-epoch";
 pub const HPKE_HEADER_ENCLAVE_BINDING: &str = "x-infrastacks-enclave-binding";
 pub const HPKE_REQUEST_ID_HEADER: &str = "x-infrastacks-request-id";
 pub const RECEIPT_REQUEST_HEADER: &str = "x-infrastacks-request-receipt";
@@ -735,6 +736,17 @@ pub fn open_request(
     outer: &OuterRequest<'_>,
     config: &OpenConfig<'_>,
 ) -> Result<OpenedRequest, HpkeReject> {
+    open_parsed(parse_envelope(envelope)?, outer, config)
+}
+
+/// Validate the outer schema once, before selecting a recipient key.
+pub(super) struct ParsedEnvelope {
+    env: JsonValue,
+    suite: HpkeSuite,
+    pub binding: String,
+}
+
+pub(super) fn parse_envelope(envelope: &[u8]) -> Result<ParsedEnvelope, HpkeReject> {
     if envelope.len() > HPKE_MAX_ENVELOPE_BYTES {
         return Err(HpkeReject::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -756,12 +768,24 @@ pub fn open_request(
     if binding.len() != 64 || !binding.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HpkeReject::bad("hpke_bad_envelope"));
     }
-    if verify_slices_are_equal(
-        binding.to_ascii_lowercase().as_bytes(),
-        config.enclave_binding_hex.as_bytes(),
-    )
-    .is_err()
-    {
+    Ok(ParsedEnvelope {
+        binding: binding.to_ascii_lowercase(),
+        env,
+        suite,
+    })
+}
+
+pub(super) fn open_parsed(
+    parsed: ParsedEnvelope,
+    outer: &OuterRequest<'_>,
+    config: &OpenConfig<'_>,
+) -> Result<OpenedRequest, HpkeReject> {
+    let ParsedEnvelope {
+        env,
+        suite,
+        binding,
+    } = parsed;
+    if verify_slices_are_equal(binding.as_bytes(), config.enclave_binding_hex.as_bytes()).is_err() {
         return Err(HpkeReject::new(
             StatusCode::CONFLICT,
             "enclave_binding_mismatch",

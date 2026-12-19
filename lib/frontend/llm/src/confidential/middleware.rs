@@ -27,7 +27,6 @@ use http_body_util::BodyExt as _;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::ConfidentialState;
 use super::enclave_guardrail::{
     BufferPermit, GuardrailClient, InferenceRoute, InspectedStream, SidecarVerdict, Stage,
     StreamReject, extract_input, extract_output, inspect_stream, stream_usage_tokens, usage_tokens,
@@ -35,18 +34,19 @@ use super::enclave_guardrail::{
 use super::guardrails::GuardrailMode;
 use super::hex_lower;
 use super::hpke::{
-    HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_STREAM, HPKE_HEADER_VERSION,
-    HPKE_MAX_ENVELOPE_BYTES, HPKE_MAX_SSE_LINE_BYTES, HPKE_MAX_STREAM_CHUNKS,
+    HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_KEY_EPOCH, HPKE_HEADER_STREAM,
+    HPKE_HEADER_VERSION, HPKE_MAX_ENVELOPE_BYTES, HPKE_MAX_SSE_LINE_BYTES, HPKE_MAX_STREAM_CHUNKS,
     HPKE_REQUEST_ID_HEADER, HpkeReject, HpkeStreamSealer, KeySchedule, OpenConfig, OuterRequest,
     RECEIPT_REQUEST_HEADER, StreamRecord, check_outer_headers, fresh_response_salt,
-    inner_response_fields, looks_like_hpke, max_buffered_plaintext_bytes, open_request,
-    seal_buffered_response,
+    inner_response_fields, looks_like_hpke, max_buffered_plaintext_bytes, open_parsed,
+    parse_envelope, seal_buffered_response,
 };
 use super::padding::{HPKE_PADDING_HEADER, JitterBudget, PaddingPolicy};
 use super::receipts::{
     GuardrailVerdict, RECEIPT_HEADER, ReceiptPayload, SignedReceipt, compute_request_id_hash,
     sign_receipt,
 };
+use super::{ConfidentialState, EnclaveIdentity};
 
 /// Largest plaintext JSON body accepted on the direct-TLS path.
 pub const DIRECT_MAX_BODY_BYTES: usize = HPKE_MAX_ENVELOPE_BYTES;
@@ -103,6 +103,13 @@ fn log_reject(status: StatusCode, code: &'static str) {
 }
 
 fn plain_error(state: &ConfidentialState, status: StatusCode, code: &'static str) -> Response {
+    error_for_identity(&state.identity(), status, code)
+}
+fn error_for_identity(
+    identity: &EnclaveIdentity,
+    status: StatusCode,
+    code: &'static str,
+) -> Response {
     log_reject(status, code);
     let response = (
         status,
@@ -110,13 +117,17 @@ fn plain_error(state: &ConfidentialState, status: StatusCode, code: &'static str
         error_body(code),
     )
         .into_response();
-    with_binding(state, response)
+    with_binding(identity, response)
 }
 
 /// Add the enclave binding and `no-store` to a confidential response.
-fn with_binding(state: &ConfidentialState, mut response: Response) -> Response {
+fn with_binding(identity: &EnclaveIdentity, mut response: Response) -> Response {
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(state.identity().binding_hex()) {
+    headers.insert(
+        HPKE_HEADER_KEY_EPOCH,
+        HeaderValue::from(identity.key_epoch()),
+    );
+    if let Ok(value) = HeaderValue::from_str(identity.binding_hex()) {
         headers.insert(HPKE_HEADER_ENCLAVE_BINDING, value);
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -170,12 +181,12 @@ fn withheld_code(verdict: GuardrailVerdict) -> &'static str {
 /// Sign a receipt when this identity holds a receipt key.
 fn make_receipt(
     state: &ConfidentialState,
+    identity: &EnclaveIdentity,
     request_id: &str,
     verdict: GuardrailVerdict,
     tokens: (u64, u64),
     hpke_encrypted: bool,
 ) -> Result<Option<SignedReceipt>, ()> {
-    let identity = state.identity();
     let Some(ecdsa) = identity.receipt_signing_key() else {
         return Ok(None);
     };
@@ -645,6 +656,7 @@ pub async fn confidential_middleware(
 
 /// Everything needed to seal responses for one opened request.
 struct Sealer {
+    identity: Arc<EnclaveIdentity>,
     state: Arc<ConfidentialState>,
     request_id: String,
     schedule: KeySchedule,
@@ -672,7 +684,7 @@ impl Sealer {
         let fields = inner_response_fields(&self.request_id, status.as_u16(), Some(headers), body);
         let sealed = seal_buffered_response(
             &self.schedule,
-            self.state.identity().binding_hex(),
+            self.identity.binding_hex(),
             &self.request_id,
             &self.request_aad_hash,
             fields,
@@ -681,7 +693,7 @@ impl Sealer {
         );
         match sealed {
             Ok(envelope) => with_binding(
-                &self.state,
+                &self.identity,
                 (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, HPKE_CONTENT_TYPE)],
@@ -713,7 +725,7 @@ impl Sealer {
     fn stream_sealer(&self) -> Option<HpkeStreamSealer> {
         HpkeStreamSealer::new(
             &self.schedule,
-            self.state.identity().binding_hex(),
+            self.identity.binding_hex(),
             &self.request_id,
             self.request_aad_hash,
             self.res_bucket(),
@@ -748,7 +760,7 @@ impl Sealer {
                 );
             }
         }
-        sse_response(&self.state, Body::from(body))
+        sse_response(&self.identity, Body::from(body))
     }
 }
 
@@ -759,9 +771,9 @@ fn error_record(code: &str) -> StreamRecord {
     }
 }
 
-fn sse_response(state: &ConfidentialState, body: Body) -> Response {
+fn sse_response(identity: &EnclaveIdentity, body: Body) -> Response {
     with_binding(
-        state,
+        identity,
         (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/event-stream")],
@@ -776,6 +788,7 @@ const OUTER_ONLY_HEADERS: &[&str] = &[
     HPKE_HEADER_VERSION,
     HPKE_HEADER_STREAM,
     HPKE_HEADER_ENCLAVE_BINDING,
+    HPKE_HEADER_KEY_EPOCH,
     HPKE_REQUEST_ID_HEADER,
     HPKE_PADDING_HEADER,
     RECEIPT_REQUEST_HEADER,
@@ -841,8 +854,22 @@ async fn hpke_request(
             "hpke_envelope_too_large",
         );
     };
+    let parsed = match parse_envelope(&envelope) {
+        Ok(parsed) => parsed,
+        Err(r) => return reject(r),
+    };
+    drop(envelope);
     let now = now_ms();
-    let identity = state.identity();
+    let mismatch = || plain_error(&state, StatusCode::CONFLICT, "enclave_binding_mismatch");
+    if parts.headers.contains_key(HPKE_HEADER_ENCLAVE_BINDING)
+        && !super::single_header(&parts.headers, HPKE_HEADER_ENCLAVE_BINDING)
+            .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.binding))
+    {
+        return mismatch();
+    }
+    let Some(identity) = state.resolve_identity_for_binding(&parsed.binding, now) else {
+        return mismatch();
+    };
     let config = OpenConfig {
         enclave_binding_hex: identity.binding_hex(),
         deployment_id: &deployment_id,
@@ -859,11 +886,10 @@ async fn hpke_request(
         request_id_header: request_id_header.as_deref(),
         padding_header: padding_header.as_deref(),
     };
-    let opened = match open_request(&envelope, &outer, &config) {
+    let opened = match open_parsed(parsed, &outer, &config) {
         Ok(opened) => opened,
         Err(r) => return reject(r),
     };
-    drop(envelope);
     if let Err(replay) =
         state
             .replay_guard()
@@ -874,6 +900,7 @@ async fn hpke_request(
     let inner_headers = opened.headers;
     let inner_body = opened.body;
     let sealer = Sealer {
+        identity,
         state: state.clone(),
         request_id: opened.request_id,
         schedule: opened.schedule,
@@ -900,8 +927,14 @@ async fn hpke_request(
     let input = match evaluate_input(guardrail, route, &body_value).await {
         InputOutcome::Proceed(verdict) => verdict,
         InputOutcome::Withhold { code, verdict } => {
-            let Ok(receipt) = make_receipt(&state, &sealer.request_id, verdict, (0, 0), true)
-            else {
+            let Ok(receipt) = make_receipt(
+                &state,
+                &sealer.identity,
+                &sealer.request_id,
+                verdict,
+                (0, 0),
+                true,
+            ) else {
                 return sealer.error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "receipt_signing_failed",
@@ -946,7 +979,14 @@ async fn hpke_buffered_response(
         // The upstream body and headers may hold diagnostics: seal a fixed error.
         drop(response);
         let verdict = upstream_error_verdict(mode, input);
-        let Ok(receipt) = make_receipt(&state, &sealer.request_id, verdict, (0, 0), true) else {
+        let Ok(receipt) = make_receipt(
+            &state,
+            &sealer.identity,
+            &sealer.request_id,
+            verdict,
+            (0, 0),
+            true,
+        ) else {
             return sealer.error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "receipt_signing_failed",
@@ -969,9 +1009,16 @@ async fn hpke_buffered_response(
         }
         Err(BodyError::Overflow) => {
             let verdict = GuardrailVerdict::ErrorFailClosed;
-            let receipt = make_receipt(&state, &sealer.request_id, verdict, (0, 0), true)
-                .ok()
-                .flatten();
+            let receipt = make_receipt(
+                &state,
+                &sealer.identity,
+                &sealer.request_id,
+                verdict,
+                (0, 0),
+                true,
+            )
+            .ok()
+            .flatten();
             return sealer.error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "guardrail_buffer_overflow",
@@ -993,8 +1040,14 @@ async fn hpke_buffered_response(
     } else {
         parsed.as_ref().and_then(usage_tokens).unwrap_or((0, 0))
     };
-    let Ok(receipt) = make_receipt(&state, &sealer.request_id, decision.verdict, tokens, true)
-    else {
+    let Ok(receipt) = make_receipt(
+        &state,
+        &sealer.identity,
+        &sealer.request_id,
+        decision.verdict,
+        tokens,
+        true,
+    ) else {
         return sealer.error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "receipt_signing_failed",
@@ -1029,6 +1082,7 @@ fn hpke_stream_response(
     };
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
     let task = StreamTask {
+        identity: sealer.identity.clone(),
         state: sealer.state.clone(),
         request_id: sealer.request_id.clone(),
         route,
@@ -1040,12 +1094,13 @@ fn hpke_stream_response(
     };
     tokio::spawn(task.run(response.into_body()));
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
-    sse_response(&sealer.state, body)
+    sse_response(&sealer.identity, body)
 }
 
 /// Drives one sealed response stream. Dropping the upstream body (on client
 /// disconnect or failure) cancels generation.
 struct StreamTask {
+    identity: Arc<EnclaveIdentity>,
     state: Arc<ConfidentialState>,
     request_id: String,
     route: InferenceRoute,
@@ -1083,8 +1138,14 @@ impl StreamTask {
             return;
         }
         if let Some(verdict) = verdict
-            && let Ok(Some(receipt)) =
-                make_receipt(&self.state, &self.request_id, verdict, (0, 0), true)
+            && let Ok(Some(receipt)) = make_receipt(
+                &self.state,
+                &self.identity,
+                &self.request_id,
+                verdict,
+                (0, 0),
+                true,
+            )
         {
             let _ = self
                 .emit(StreamRecord::Receipt(receipt.json().clone()))
@@ -1094,7 +1155,14 @@ impl StreamTask {
     }
 
     async fn finish(&mut self, verdict: GuardrailVerdict, tokens: (u64, u64)) {
-        match make_receipt(&self.state, &self.request_id, verdict, tokens, true) {
+        match make_receipt(
+            &self.state,
+            &self.identity,
+            &self.request_id,
+            verdict,
+            tokens,
+            true,
+        ) {
             Ok(receipt) => {
                 if let Some(receipt) = receipt
                     && self
@@ -1251,12 +1319,12 @@ fn add_receipt_header(mut response: Response, receipt: Option<&SignedReceipt>) -
 }
 
 fn direct_error(
-    state: &ConfidentialState,
+    identity: &EnclaveIdentity,
     status: StatusCode,
     code: &'static str,
     receipt: Option<&SignedReceipt>,
 ) -> Response {
-    add_receipt_header(plain_error(state, status, code), receipt)
+    add_receipt_header(error_for_identity(identity, status, code), receipt)
 }
 
 async fn direct_request(
@@ -1279,38 +1347,40 @@ async fn direct_request(
         return plain_error(&state, reject.status, reject.code);
     }
     let guardrail = state.guardrail().cloned();
-    let receipts = state.identity().receipt_signing_key().is_some();
+    let identity = state.identity();
+    let receipts = identity.receipt_signing_key().is_some();
     if guardrail.is_none() && !receipts {
         let response = next.run(request).await;
         if !response.status().is_success() {
-            return plain_error(&state, response.status(), "upstream_error");
+            return error_for_identity(&identity, response.status(), "upstream_error");
         }
-        return with_binding(&state, response);
+        return with_binding(&identity, response);
     }
     let (parts, body) = request.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, DIRECT_MAX_BODY_BYTES).await else {
-        return plain_error(&state, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        return error_for_identity(&identity, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return plain_error(&state, StatusCode::BAD_REQUEST, "invalid_json_body");
+        return error_for_identity(&identity, StatusCode::BAD_REQUEST, "invalid_json_body");
     };
     let (body_value, stream) = match parse_body(text) {
         Ok(parsed) => parsed,
-        Err(code) => return plain_error(&state, StatusCode::BAD_REQUEST, code),
+        Err(code) => return error_for_identity(&identity, StatusCode::BAD_REQUEST, code),
     };
     let mode = guardrail.as_ref().map(GuardrailClient::mode);
     let input = match evaluate_input(guardrail.as_ref(), route, &body_value).await {
         InputOutcome::Proceed(verdict) => verdict,
         InputOutcome::Withhold { code, verdict } => {
-            let Ok(receipt) = make_receipt(&state, &request_id, verdict, (0, 0), false) else {
-                return plain_error(
-                    &state,
+            let Ok(receipt) = make_receipt(&state, &identity, &request_id, verdict, (0, 0), false)
+            else {
+                return error_for_identity(
+                    &identity,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "receipt_signing_failed",
                 );
             };
             return direct_error(
-                &state,
+                &identity,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 code,
                 receipt.as_ref(),
@@ -1327,31 +1397,41 @@ async fn direct_request(
         // The upstream body and headers may hold diagnostics: return a fixed error.
         drop(response);
         let verdict = upstream_error_verdict(mode, input);
-        let Ok(receipt) = make_receipt(&state, &request_id, verdict, (0, 0), false) else {
-            return plain_error(
-                &state,
+        let Ok(receipt) = make_receipt(&state, &identity, &request_id, verdict, (0, 0), false)
+        else {
+            return error_for_identity(
+                &identity,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "receipt_signing_failed",
             );
         };
-        return direct_error(&state, status, "upstream_error", receipt.as_ref());
+        return direct_error(&identity, status, "upstream_error", receipt.as_ref());
     }
 
     if stream && status == StatusCode::OK && is_event_stream(&response) {
         let Some(client) = guardrail else {
             // No guardrail: release as generated, with a receipt signed at header time.
             let verdict = decide(mode, input, None).verdict;
-            let Ok(receipt) = make_receipt(&state, &request_id, verdict, (0, 0), false) else {
-                return plain_error(
-                    &state,
+            let Ok(receipt) = make_receipt(&state, &identity, &request_id, verdict, (0, 0), false)
+            else {
+                return error_for_identity(
+                    &identity,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "receipt_signing_failed",
                 );
             };
-            return add_receipt_header(with_binding(&state, response), receipt.as_ref());
+            return add_receipt_header(with_binding(&identity, response), receipt.as_ref());
         };
-        return direct_guarded_stream(&state, &request_id, route, &client, mode, input, response)
-            .await;
+        return direct_guarded_stream(
+            &state,
+            &identity,
+            &request_id,
+            route,
+            &client,
+            input,
+            response,
+        )
+        .await;
     }
 
     let (mut parts, body) = response.into_parts();
@@ -1371,11 +1451,11 @@ async fn direct_request(
         }
         Err(BodyError::Overflow) => {
             let verdict = GuardrailVerdict::ErrorFailClosed;
-            let receipt = make_receipt(&state, &request_id, verdict, (0, 0), false)
+            let receipt = make_receipt(&state, &identity, &request_id, verdict, (0, 0), false)
                 .ok()
                 .flatten();
             return direct_error(
-                &state,
+                &identity,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "guardrail_buffer_overflow",
                 receipt.as_ref(),
@@ -1393,16 +1473,23 @@ async fn direct_request(
     } else {
         parsed.as_ref().and_then(usage_tokens).unwrap_or((0, 0))
     };
-    let Ok(receipt) = make_receipt(&state, &request_id, decision.verdict, tokens, false) else {
-        return plain_error(
-            &state,
+    let Ok(receipt) = make_receipt(
+        &state,
+        &identity,
+        &request_id,
+        decision.verdict,
+        tokens,
+        false,
+    ) else {
+        return error_for_identity(
+            &identity,
             StatusCode::INTERNAL_SERVER_ERROR,
             "receipt_signing_failed",
         );
     };
     if decision.withhold {
         return direct_error(
-            &state,
+            &identity,
             StatusCode::UNPROCESSABLE_ENTITY,
             withheld_code(decision.verdict),
             receipt.as_ref(),
@@ -1410,7 +1497,7 @@ async fn direct_request(
     }
     parts.headers.remove(header::CONTENT_LENGTH);
     let response = Response::from_parts(parts, Body::from(bytes));
-    let response = add_receipt_header(with_binding(&state, response), receipt.as_ref());
+    let response = add_receipt_header(with_binding(&identity, response), receipt.as_ref());
     drop(permit);
     response
 }
@@ -1439,18 +1526,21 @@ fn frame_direct_stream(inspected: InspectedStream, done: bool) -> String {
 
 async fn direct_guarded_stream(
     state: &ConfidentialState,
+    identity: &EnclaveIdentity,
     request_id: &str,
     route: InferenceRoute,
     client: &GuardrailClient,
-    mode: Option<GuardrailMode>,
+
     input: Option<SidecarVerdict>,
     response: Response,
 ) -> Response {
+    let mode = Some(client.mode());
     let body = response.into_body();
     let mut permit = state.buffer_budget().permit();
     let fail = |code: &'static str| {
         let receipt = make_receipt(
             state,
+            identity,
             request_id,
             GuardrailVerdict::ErrorFailClosed,
             (0, 0),
@@ -1459,7 +1549,7 @@ async fn direct_guarded_stream(
         .ok()
         .flatten();
         direct_error(
-            state,
+            identity,
             StatusCode::UNPROCESSABLE_ENTITY,
             code,
             receipt.as_ref(),
@@ -1482,16 +1572,17 @@ async fn direct_guarded_stream(
     } else {
         stream_usage_tokens(&inspected.events)
     };
-    let Ok(receipt) = make_receipt(state, request_id, decision.verdict, tokens, false) else {
-        return plain_error(
-            state,
+    let Ok(receipt) = make_receipt(state, identity, request_id, decision.verdict, tokens, false)
+    else {
+        return error_for_identity(
+            identity,
             StatusCode::INTERNAL_SERVER_ERROR,
             "receipt_signing_failed",
         );
     };
     if decision.withhold {
         return direct_error(
-            state,
+            identity,
             StatusCode::UNPROCESSABLE_ENTITY,
             withheld_code(decision.verdict),
             receipt.as_ref(),
@@ -1499,7 +1590,7 @@ async fn direct_guarded_stream(
     }
     // Upstream framing and headers are discarded; the body is built from the
     // validated events.
-    let response = sse_response(state, Body::from(frame_direct_stream(inspected, done)));
+    let response = sse_response(identity, Body::from(frame_direct_stream(inspected, done)));
     drop(permit);
     add_receipt_header(response, receipt.as_ref())
 }
@@ -1581,6 +1672,7 @@ mod tests {
             require_signed_receipts: setup.receipts,
             require_pq_receipts: setup.pq_receipts,
             guardrail,
+            ..Default::default()
         };
         let identity = EnclaveIdentity::generate_for_policy(&policy).unwrap();
         let state = Arc::new(ConfidentialState::new(
@@ -1715,13 +1807,17 @@ mod tests {
     }
 
     /// A router whose chat handler returns `make()` and counts calls.
-    fn upstream_app(h: &Harness, make: fn() -> Response) -> Router {
+    fn upstream_app(
+        h: &Harness,
+        make: impl Fn() -> Response + Clone + Send + Sync + 'static,
+    ) -> Router {
         let calls = h.calls.clone();
         Router::new()
             .route(
                 "/v1/chat/completions",
                 post(move || {
                     calls.fetch_add(1, Ordering::SeqCst);
+                    let make = make.clone();
                     async move { make() }
                 }),
             )
@@ -1861,6 +1957,125 @@ mod tests {
             .iter()
             .map(|r| r.get("type").unwrap().as_str().unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn previous_epoch_pins_open_seal_and_receipt() {
+        let h = harness(Setup {
+            pq_hpke: true,
+            pq_receipts: true,
+            ..Default::default()
+        })
+        .await;
+        let old = h.state.identity();
+        let sent = seal(&h, 1, true, false, None, &chat_body("hi", false));
+        let mut request = hpke_http(&sent, false, "/v1/chat/completions");
+        request.headers_mut().insert(
+            HPKE_HEADER_ENCLAVE_BINDING,
+            old.binding_hex().parse().unwrap(),
+        );
+        assert_eq!(h.state.rotate_identity().unwrap(), 2);
+        let new = h.state.identity();
+        assert_ne!(new.tls_spki_der(), old.tls_spki_der());
+        assert_ne!(new.hpke_public_key(), old.hpke_public_key());
+        assert_ne!(
+            new.pq_hpke_key().unwrap().public_key(),
+            old.pq_hpke_key().unwrap().public_key()
+        );
+        assert_ne!(new.pq_receipt_public_key(), old.pq_receipt_public_key());
+        let (status, headers, body) = send(&h, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[HPKE_HEADER_KEY_EPOCH], "1");
+        assert_eq!(headers[HPKE_HEADER_ENCLAVE_BINDING], old.binding_hex());
+        let plaintext =
+            test_sender::open_buffered(&sent.sealed, old.binding_hex(), &sent.request_id, &body);
+        let inner = parse_strict_object(&plaintext).unwrap();
+        let receipt = decode_receipt_header(
+            inner
+                .get("headers")
+                .unwrap()
+                .get(RECEIPT_HEADER)
+                .unwrap()
+                .as_str()
+                .unwrap(),
+        );
+        let payload = payload_from(&receipt);
+        assert_eq!(payload.enclave_binding, old.binding_hex());
+        assert!(verify_receipt(
+            &receipt,
+            &payload,
+            old.receipt_public_key().unwrap(),
+            old.pq_receipt_public_key()
+        ));
+    }
+
+    #[tokio::test]
+    async fn header_cannot_override_envelope_and_old_stream_uses_pinned_keys() {
+        let h = harness(Setup::default()).await;
+        let old = h.state.identity();
+        let sent = seal(&h, 1, false, true, None, &chat_body("hello", true));
+        h.state.rotate_identity().unwrap();
+        let request = || hpke_http(&sent, true, "/v1/chat/completions");
+        let mut conflicting = request();
+        conflicting.headers_mut().insert(
+            HPKE_HEADER_ENCLAVE_BINDING,
+            h.state.identity().binding_hex().parse().unwrap(),
+        );
+        let (status, _, body) = send(&h, conflicting).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error_code(&body), "enclave_binding_mismatch");
+        let (status, headers, body) = send(&h, request()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[HPKE_HEADER_KEY_EPOCH], "1");
+        assert_eq!(headers[HPKE_HEADER_ENCLAVE_BINDING], old.binding_hex());
+        let records = test_sender::open_stream(
+            &sent.sealed,
+            old.binding_hex(),
+            &sent.request_id,
+            std::str::from_utf8(&body).unwrap(),
+        );
+        let record = parse_strict_object(&records[records.len() - 2].0).unwrap();
+        let receipt = record.get("receipt").unwrap();
+        assert!(verify_receipt(
+            receipt,
+            &payload_from(receipt),
+            old.receipt_public_key().unwrap(),
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_envelope_rejected_before_dispatch() {
+        for expire in [true, false] {
+            let h = harness(Setup::default()).await;
+            let sent = seal(&h, 1, false, false, None, &chat_body("hi", false));
+            h.state.rotate_identity().unwrap();
+            if expire {
+                h.state
+                    .ring
+                    .write()
+                    .unwrap()
+                    .previous
+                    .as_mut()
+                    .unwrap()
+                    .expires_at_ms = now_ms();
+            } else {
+                h.state.rotate_identity().unwrap();
+            }
+            let (status, headers, body) =
+                send(&h, hpke_http(&sent, false, "/v1/chat/completions")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(error_code(&body), "enclave_binding_mismatch");
+            assert_binding(&h, &headers);
+            assert_eq!(
+                headers[HPKE_HEADER_KEY_EPOCH],
+                if expire { "2" } else { "3" }
+            );
+            assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+            if expire {
+                assert!(h.state.ring.read().unwrap().previous.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2305,7 +2520,10 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let app = upstream_app(&h, || {
+        let state = h.state.clone();
+        let old = state.identity();
+        let app = upstream_app(&h, move || {
+            state.rotate_identity().unwrap();
             sse_body(concat!(
                 "event: x\nid: LEAK-ID\n: LEAK-COMMENT\nretry: 1\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
@@ -2326,6 +2544,9 @@ mod tests {
         assert_eq!(body, format!("data: {event}\n\ndata: [DONE]\n\n"));
         let receipt = decode_receipt_header(headers.get(RECEIPT_HEADER).unwrap().to_str().unwrap());
         let payload = payload_from(&receipt);
+        assert_eq!(headers[HPKE_HEADER_KEY_EPOCH], "1");
+        assert_eq!(headers[HPKE_HEADER_ENCLAVE_BINDING], old.binding_hex());
+        assert_eq!(payload.enclave_binding, old.binding_hex());
         assert_eq!(payload.guardrail_verdict, GuardrailVerdict::Allow);
     }
 

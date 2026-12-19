@@ -1100,6 +1100,9 @@ pub mod fips {
 
 /// Confidential-computing (TEE) mode environment variables
 pub mod confidential {
+    pub const DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS: &str =
+        "DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS";
+    pub const DYN_CONFIDENTIAL_KEY_OVERLAP_SECS: &str = "DYN_CONFIDENTIAL_KEY_OVERLAP_SECS";
     /// Enable confidential mode: attested ephemeral identity, TLS 1.3 only,
     /// zero-content logging, and server-enforced `cache_salt`.
     pub const DYN_CONFIDENTIAL_MODE: &str = "DYN_CONFIDENTIAL_MODE";
@@ -1438,6 +1441,8 @@ mod tests {
             fips::DYN_FIPS_MODE,
             fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV,
             // Confidential
+            confidential::DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS,
+            confidential::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS,
             confidential::DYN_CONFIDENTIAL_MODE,
             confidential::DYN_CONFIDENTIAL_ATTESTATION_MODE,
             confidential::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256,
@@ -1502,6 +1507,8 @@ mod tests {
         assert!(fips::DYN_FIPS_MODE.starts_with("DYN_FIPS_"));
         assert!(fips::DYN_FIPS_ALLOW_UNVALIDATED_DEV.starts_with("DYN_FIPS_"));
         for var in [
+            confidential::DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS,
+            confidential::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS,
             confidential::DYN_CONFIDENTIAL_MODE,
             confidential::DYN_CONFIDENTIAL_ATTESTATION_MODE,
             confidential::DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256,

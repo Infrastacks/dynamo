@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: InfraStacks confidential-computing contribution.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Confidential Dynamo v1.8.0+ recipe for vLLM on NVIDIA H100 CC (AMD SEV-SNP + H100 single-cvm).
+# Replace all placeholder sha256:... digests and cluster/deployment IDs before deploying.
+# Verify post-deploy with the `dynamo-confidential-verify` skill.
+
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: vllm-agg-h100-cc
+  namespace: dynamo-confidential
+spec:
+  services:
+    Frontend:
+      dynamoNamespace: dynamo-confidential
+      componentType: frontend
+      replicas: 1
+      envs:
+        - name: DYN_CONFIDENTIAL_MODE
+          value: "1"
+        - name: DYN_CONFIDENTIAL_ATTESTATION_MODE
+          value: "sev-snp-h100"
+        - name: DYN_CONFIDENTIAL_KV_OFFLOAD_MODE
+          value: "disabled"
+        - name: DYN_CONFIDENTIAL_DISAGGREGATION_MODE
+          value: "single-cvm"
+        # Replace with the pinned sha256:<64-hex> digest of ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
+        - name: DYN_CONFIDENTIAL_IMAGE_DIGEST
+          value: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        # Replace with the pinned 64-hex SHA-256 of the served model weight manifest
+        - name: DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256
+          value: "0000000000000000000000000000000000000000000000000000000000000000"
+        - name: DYN_CONFIDENTIAL_CLUSTER_ID
+          value: "replace-with-cluster-id"
+        - name: DYN_CONFIDENTIAL_DEPLOYMENT_ID
+          value: "replace-with-deployment-id"
+        # Fail-closed: plaintext Direct TLS inference requests are rejected
+        - name: DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS
+          value: "false"
+        # Require hybrid post-quantum X-Wing (ML-KEM-768 + X25519) HPKE requests
+        - name: DYN_CONFIDENTIAL_REQUIRE_PQ_HPKE
+          value: "1"
+        # Require metadata-only signed receipts (hybrid ES256+ML-DSA-65)
+        - name: DYN_CONFIDENTIAL_REQUIRE_SIGNED_RECEIPTS
+          value: "1"
+        - name: DYN_CONFIDENTIAL_REQUIRE_PQ_RECEIPTS
+          value: "1"
+        # Zero-downtime enclave key rotation (24h interval, 360s overlap covering HPKE freshness window)
+        - name: DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS
+          value: "86400"
+        - name: DYN_CONFIDENTIAL_KEY_OVERLAP_SECS
+          value: "360"
+        - name: DYN_CONFIDENTIAL_TENANT_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: confidential-tenant-hmac
+              key: DYN_CONFIDENTIAL_TENANT_HMAC_KEY
+      extraPodSpec:
+        mainContainer:
+          image: ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
+          command:
+            - python3
+          args:
+            - -m
+            - dynamo.frontend
+            - --http-port
+            - "8000"
+    VllmWorker:
+      dynamoNamespace: dynamo-confidential
+      componentType: worker
+      replicas: 1
+      resources:
+        limits:
+          gpu: "1"
+      envs:
+        - name: DYN_CONFIDENTIAL_MODE
+          value: "1"
+        - name: DYN_CONFIDENTIAL_ATTESTATION_MODE
+          value: "sev-snp-h100"
+        - name: DYN_CONFIDENTIAL_KV_OFFLOAD_MODE
+          value: "disabled"
+        - name: DYN_CONFIDENTIAL_DISAGGREGATION_MODE
+          value: "single-cvm"
+        # Replace with the pinned sha256:<64-hex> digest of ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
+        - name: DYN_CONFIDENTIAL_IMAGE_DIGEST
+          value: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        # Replace with the pinned 64-hex SHA-256 of the served model weight manifest
+        - name: DYN_CONFIDENTIAL_MODEL_MANIFEST_SHA256
+          value: "0000000000000000000000000000000000000000000000000000000000000000"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token-secret
+              key: HF_TOKEN
+      extraPodSpec:
+        mainContainer:
+          image: ghcr.io/infrastacks/dynamo-vllm-runtime:1.8.0-t4
+          command:
+            - python3
+          args:
+            - -m
+            - dynamo.vllm
+            - --model
+            - Qwen/Qwen3-32B-FP8
+            - --tensor-parallel-size
+            - "1"

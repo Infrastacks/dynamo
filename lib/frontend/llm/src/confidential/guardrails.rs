@@ -200,8 +200,10 @@ fn internal_transport_tls_from_env() -> bool {
 }
 
 /// Raw relay, receipt, and guardrail settings, read from the environment.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ConfidentialFeatureConfig {
+    pub key_rotation_interval_secs: Option<u64>,
+    pub key_overlap_secs: u64,
     pub cluster_id: Option<String>,
     pub deployment_id: Option<String>,
     pub allow_direct_tls: bool,
@@ -218,10 +220,47 @@ pub struct ConfidentialFeatureConfig {
     pub guardrail_endpoint: Option<String>,
     pub guardrail_timeout_ms: Option<String>,
 }
+impl Default for ConfidentialFeatureConfig {
+    fn default() -> Self {
+        Self {
+            key_rotation_interval_secs: None,
+            key_overlap_secs: 300,
+            cluster_id: Default::default(),
+            deployment_id: Default::default(),
+            allow_direct_tls: Default::default(),
+            require_akr: Default::default(),
+            require_pq_hpke: Default::default(),
+            require_signed_receipts: Default::default(),
+            require_pq_receipts: Default::default(),
+            guardrail_enabled: Default::default(),
+            guardrail_model: Default::default(),
+            guardrail_image_digest: Default::default(),
+            guardrail_manifest_sha256: Default::default(),
+            guardrail_mode: Default::default(),
+            guardrail_failure_policy: Default::default(),
+            guardrail_endpoint: Default::default(),
+            guardrail_timeout_ms: Default::default(),
+        }
+    }
+}
+
+fn parse_seconds(name: &str, value: Option<std::ffi::OsString>) -> anyhow::Result<Option<u64>> {
+    value
+        .map(|v| {
+            v.to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| anyhow::anyhow!("{name} must be an unsigned integer"))
+        })
+        .transpose()
+}
 
 impl ConfidentialFeatureConfig {
-    pub fn from_env() -> Self {
-        Self {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let seconds = |name: &str| parse_seconds(name, std::env::var_os(name));
+        Ok(Self {
+            key_rotation_interval_secs: seconds(env::DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS)?
+                .filter(|&v| v != 0),
+            key_overlap_secs: seconds(env::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS)?.unwrap_or(300),
             cluster_id: env_string(env::DYN_CONFIDENTIAL_CLUSTER_ID),
             deployment_id: env_string(env::DYN_CONFIDENTIAL_DEPLOYMENT_ID),
             allow_direct_tls: env_is_truthy(env::DYN_CONFIDENTIAL_ALLOW_DIRECT_TLS),
@@ -237,7 +276,7 @@ impl ConfidentialFeatureConfig {
             guardrail_failure_policy: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_FAILURE_POLICY),
             guardrail_endpoint: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_ENDPOINT),
             guardrail_timeout_ms: env_string(env::DYN_CONFIDENTIAL_GUARDRAIL_TIMEOUT_MS),
-        }
+        })
     }
 
     /// `(name, value)` of every `DYN_CONFIDENTIAL_GUARDRAIL_*` setting except the switch.
@@ -325,8 +364,10 @@ impl GuardrailPolicy {
 }
 
 /// The validated relay, receipt, and guardrail policy.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfidentialFeatures {
+    pub key_rotation_interval_secs: Option<u64>,
+    pub key_overlap_secs: u64,
     pub cluster_id: Option<String>,
     pub deployment_id: Option<String>,
     pub allow_direct_tls: bool,
@@ -335,6 +376,22 @@ pub struct ConfidentialFeatures {
     pub require_signed_receipts: bool,
     pub require_pq_receipts: bool,
     pub guardrail: Option<GuardrailPolicy>,
+}
+impl Default for ConfidentialFeatures {
+    fn default() -> Self {
+        Self {
+            key_rotation_interval_secs: None,
+            key_overlap_secs: 300,
+            cluster_id: Default::default(),
+            deployment_id: Default::default(),
+            allow_direct_tls: Default::default(),
+            require_akr: Default::default(),
+            require_pq_hpke: Default::default(),
+            require_signed_receipts: Default::default(),
+            require_pq_receipts: Default::default(),
+            guardrail: Default::default(),
+        }
+    }
 }
 
 /// The validated confidential-mode policy.
@@ -501,7 +558,26 @@ fn validate_features(
         None
     };
 
+    let key_overlap_secs = config.key_overlap_secs;
+    let key_rotation_interval_secs = config.key_rotation_interval_secs.filter(|&v| v != 0);
+    if !(30..=3600).contains(&key_overlap_secs) {
+        violations.push(format!(
+            "{} must be in 30..=3600",
+            env::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS
+        ));
+    }
+    if let Some(interval) = key_rotation_interval_secs
+        && (!(60..=604_800).contains(&interval) || interval <= key_overlap_secs)
+    {
+        violations.push(format!(
+            "{} must be in 60..=604800 and exceed {}",
+            env::DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS,
+            env::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS
+        ));
+    }
     ConfidentialFeatures {
+        key_overlap_secs,
+        key_rotation_interval_secs,
         cluster_id,
         deployment_id,
         allow_direct_tls: config.allow_direct_tls,
@@ -917,6 +993,48 @@ mod tests {
             .expect_err("startup should be refused")
             .to_string();
         assert!(error.contains(needle), "{needle:?} not in: {error}");
+    }
+
+    #[test]
+    fn rotation_settings_fail_closed() {
+        for name in [
+            env::DYN_CONFIDENTIAL_KEY_ROTATION_INTERVAL_SECS,
+            env::DYN_CONFIDENTIAL_KEY_OVERLAP_SECS,
+        ] {
+            for bad in ["", "-1", "1.5", "bad", "18446744073709551616"] {
+                assert!(parse_seconds(name, Some(bad.into())).is_err());
+            }
+            assert_eq!(parse_seconds(name, None).unwrap(), None);
+        }
+        assert_eq!(features_ok(&ids()).key_overlap_secs, 300);
+        for (interval, overlap) in [
+            (59, 30),
+            (604801, 300),
+            (301, 29),
+            (0, 3601),
+            (300, 300),
+            (60, 61),
+        ] {
+            features_refused(
+                &ConfidentialFeatureConfig {
+                    key_rotation_interval_secs: Some(interval),
+                    key_overlap_secs: overlap,
+                    ..ids()
+                },
+                &["DYN_CONFIDENTIAL_KEY_"],
+            );
+        }
+        for (interval, overlap) in [(0, 300), (60, 30), (604800, 3600)] {
+            let f = features_ok(&ConfidentialFeatureConfig {
+                key_rotation_interval_secs: Some(interval),
+                key_overlap_secs: overlap,
+                ..ids()
+            });
+            assert_eq!(
+                f.key_rotation_interval_secs,
+                (interval != 0).then_some(interval)
+            );
+        }
     }
 
     fn ids() -> ConfidentialFeatureConfig {
