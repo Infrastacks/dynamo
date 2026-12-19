@@ -8,8 +8,10 @@
 //! - [`MeteringCollector`] — background batch sender (tokio task + mpsc channel).
 //! - [`MeteringGuard`] — RAII per-request guard that assembles and submits a record on drop.
 
+use crate::confidential::receipts::{ConfidentialMeteringProof, compute_request_id_hash};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -34,6 +36,8 @@ pub struct MeteringRecord {
     pub status: String,
     /// Unix epoch milliseconds.
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential_proof: Option<ConfidentialMeteringProof>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -50,9 +54,22 @@ struct MeteringBatchRequest {
 /// Background batch sender that flushes metering records via HTTP POST.
 pub struct MeteringCollector {
     tx: mpsc::Sender<MeteringRecord>,
+    confidential_mode: bool,
 }
 
 impl MeteringCollector {
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Arc<Self>, mpsc::Receiver<MeteringRecord>) {
+        let (tx, rx) = mpsc::channel(1);
+        (
+            Arc::new(Self {
+                tx,
+                confidential_mode: true,
+            }),
+            rx,
+        )
+    }
+
     /// Create a new collector.
     ///
     /// Spawns a tokio task that batches records and POSTs them as JSON to
@@ -81,7 +98,12 @@ impl MeteringCollector {
             cancel,
         ));
 
-        Arc::new(Self { tx })
+        Arc::new(Self {
+            tx,
+            confidential_mode: dynamo_runtime::config::env_is_truthy(
+                dynamo_runtime::config::environment_names::confidential::DYN_CONFIDENTIAL_MODE,
+            ),
+        })
     }
 
     /// Non-blocking send — drops the record if the channel is full.
@@ -223,6 +245,90 @@ impl MeteringCollector {
 // MeteringGuard
 // ---------------------------------------------------------------------------
 
+// The response observer can drop before the middleware signs a buffered
+// receipt, or after it signs a streaming receipt. Join both at last release.
+#[derive(Default)]
+pub(crate) struct ConfidentialMetering {
+    proof: OnceLock<ConfidentialMeteringProof>,
+    observed: OnceLock<Arc<TokenCounts>>,
+    pending: OnceLock<(Arc<MeteringCollector>, MeteringRecord)>,
+}
+
+tokio::task_local! {
+    pub(crate) static CONFIDENTIAL_METERING: Arc<ConfidentialMetering>;
+}
+
+#[derive(Default)]
+struct TokenCounts {
+    input: AtomicUsize,
+    output: AtomicUsize,
+}
+
+// The chat handler spawns a detached task. Bridge only the server-minted
+// inference span ID, never a correlation header or a client request ID.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Arc<ConfidentialMetering>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) struct Registration(String);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let context = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        drop(context);
+    }
+}
+
+impl ConfidentialMetering {
+    pub(crate) fn register(self: &Arc<Self>, id: String) -> Option<Registration> {
+        let mut active = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(&id) {
+            return None;
+        }
+        active.insert(id.clone(), self.clone());
+        Some(Registration(id))
+    }
+
+    pub(crate) fn counts(&self) -> Option<(u64, u64)> {
+        self.observed.get().map(|c| {
+            (
+                c.input.load(Ordering::Relaxed) as u64,
+                c.output.load(Ordering::Relaxed) as u64,
+            )
+        })
+    }
+
+    pub(crate) fn attach(&self, proof: ConfidentialMeteringProof) -> anyhow::Result<()> {
+        self.proof
+            .set(proof)
+            .map_err(|_| anyhow::anyhow!("duplicate metering proof"))
+    }
+}
+
+impl Drop for ConfidentialMetering {
+    fn drop(&mut self) {
+        let Some((collector, mut record)) = self.pending.take() else {
+            return;
+        };
+        match self.proof.take() {
+            Some(proof)
+                if proof.input_tokens == record.input_tokens as u64
+                    && proof.output_tokens == record.output_tokens as u64 =>
+            {
+                record.request_id = proof.request_id_hash.clone();
+                record.confidential_proof = Some(proof);
+            }
+            Some(_) => tracing::warn!("Recording unverified usage because receipt counts differ"),
+            None => tracing::warn!("Recording unverified usage without a metering proof"),
+        }
+        collector.record(record);
+    }
+}
+
 /// RAII guard that assembles a [`MeteringRecord`] on drop and forwards it to
 /// the [`MeteringCollector`].
 pub struct MeteringGuard {
@@ -231,10 +337,10 @@ pub struct MeteringGuard {
     model: String,
     org_id: Option<String>,
     start_time: Instant,
-    input_tokens: AtomicUsize,
-    output_tokens: AtomicUsize,
+    counts: Arc<TokenCounts>,
     ttft_ms: Mutex<Option<f64>>,
     status: Mutex<String>,
+    confidential: OnceLock<Arc<ConfidentialMetering>>,
 }
 
 impl MeteringGuard {
@@ -244,23 +350,46 @@ impl MeteringGuard {
         model: String,
         org_id: Option<String>,
     ) -> Self {
+        let confidential = OnceLock::new();
+        let counts = Arc::new(TokenCounts::default());
+        let context = CONFIDENTIAL_METERING.try_with(Arc::clone).ok().or_else(|| {
+            IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&request_id)
+                .cloned()
+        });
+        // A detached handler can start after cancellation removed its registration.
+        let context = context.or_else(|| collector.confidential_mode.then(Default::default));
+        let request_id = if let Some(context) = context {
+            let _ = context.observed.set(counts.clone());
+            let _ = confidential.set(context);
+            compute_request_id_hash(&request_id)
+        } else {
+            request_id
+        };
         Self {
+            confidential,
             collector,
             request_id,
             model,
             org_id,
             start_time: Instant::now(),
-            input_tokens: AtomicUsize::new(0),
-            output_tokens: AtomicUsize::new(0),
+            counts,
             ttft_ms: Mutex::new(None),
             status: Mutex::new("error".to_string()),
         }
     }
 
+    pub fn set_confidential_proof(&self, proof: ConfidentialMeteringProof) {
+        let context = self.confidential.get_or_init(Default::default);
+        let _ = context.attach(proof);
+    }
+
     /// Accumulate token counts (called per chunk).
     pub fn record_tokens(&self, input: usize, output: usize) {
-        self.input_tokens.fetch_add(input, Ordering::Relaxed);
-        self.output_tokens.fetch_add(output, Ordering::Relaxed);
+        self.counts.input.fetch_add(input, Ordering::Relaxed);
+        self.counts.output.fetch_add(output, Ordering::Relaxed);
     }
 
     /// Record time-to-first-token (milliseconds).
@@ -319,22 +448,137 @@ impl Drop for MeteringGuard {
             request_id: self.request_id.clone(),
             model: self.model.clone(),
             org_id: self.org_id.clone(),
-            input_tokens: self.input_tokens.load(Ordering::Relaxed),
-            output_tokens: self.output_tokens.load(Ordering::Relaxed),
+            input_tokens: self.counts.input.load(Ordering::Relaxed),
+            output_tokens: self.counts.output.load(Ordering::Relaxed),
             ttft_ms,
             itl_ms: None, // populated by metrics integration if available
             duration_ms,
             status,
             timestamp,
+            confidential_proof: None,
         };
 
-        self.collector.record(record);
+        if let Some(context) = self.confidential.get() {
+            if let Err((collector, record)) = context.pending.set((self.collector.clone(), record))
+            {
+                tracing::warn!("Recording additional usage without a metering proof");
+                collector.record(record);
+            }
+        } else {
+            self.collector.record(record);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MeteringBatchRequest, MeteringRecord};
+    use super::*;
+
+    #[tokio::test]
+    async fn proof_and_record_join_in_either_order() {
+        for proof_first in [true, false] {
+            let (collector, mut rx) = MeteringCollector::test_channel();
+            let proof = ConfidentialMeteringProof {
+                receipt_hash: "ab".repeat(32),
+                request_id_hash: "cd".repeat(32),
+                enclave_binding: "ef".repeat(32),
+                key_epoch: 1,
+                input_tokens: 3,
+                output_tokens: 4,
+                timestamp_ms: 123,
+                algorithm: "ES256".into(),
+                signature_base64: "test".into(),
+            };
+            CONFIDENTIAL_METERING
+                .scope(Default::default(), async {
+                    let _registration =
+                        CONFIDENTIAL_METERING.with(|c| c.register("private-id".into()).unwrap());
+                    let guard = tokio::spawn(async move {
+                        MeteringGuard::new(collector, "private-id".into(), "model".into(), None)
+                    })
+                    .await
+                    .unwrap();
+                    guard.record_tokens(3, 4);
+                    if proof_first {
+                        guard.set_confidential_proof(proof);
+                    } else {
+                        drop(guard);
+                        CONFIDENTIAL_METERING
+                            .with(|context| context.attach(proof))
+                            .unwrap();
+                    }
+                })
+                .await;
+            let value = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+            assert_eq!(value["confidentialProof"]["inputTokens"], 3);
+            assert_eq!(value["requestId"], "cd".repeat(32));
+            assert!(!value.to_string().contains("private-id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_emits_hashed_unverified_usage() {
+        let (collector, mut rx) = MeteringCollector::test_channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(async move {
+            let context = Arc::new(ConfidentialMetering::default());
+            let _registration = context.register("cancelled-id".into()).unwrap();
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        tokio::spawn(async move {
+            let guard = MeteringGuard::new(collector, "cancelled-id".into(), "model".into(), None);
+            guard.record_tokens(5, 3);
+        })
+        .await
+        .unwrap();
+        let record = rx.try_recv().unwrap();
+        assert_eq!(record.request_id, compute_request_id_hash("cancelled-id"));
+        assert_eq!((record.input_tokens, record.output_tokens), (5, 3));
+        assert!(record.confidential_proof.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_or_inconsistent_proof_emits_unverified_usage() {
+        for attach in [true, false] {
+            let (collector, mut rx) = MeteringCollector::test_channel();
+            CONFIDENTIAL_METERING
+                .scope(Arc::new(ConfidentialMetering::default()), async {
+                    let guard =
+                        MeteringGuard::new(collector, "private".into(), "model".into(), None);
+                    guard.record_tokens(7, 8);
+                    if attach {
+                        guard.set_confidential_proof(ConfidentialMeteringProof {
+                            receipt_hash: "ab".repeat(32),
+                            request_id_hash: "cd".repeat(32),
+                            enclave_binding: "ef".repeat(32),
+                            key_epoch: 1,
+                            input_tokens: 7,
+                            output_tokens: 9,
+                            timestamp_ms: 123,
+                            algorithm: "ES256".into(),
+                            signature_base64: "test".into(),
+                        });
+                    }
+                })
+                .await;
+            let record = rx.try_recv().unwrap();
+            assert_eq!(record.request_id, compute_request_id_hash("private"));
+            assert_eq!((record.input_tokens, record.output_tokens), (7, 8));
+            assert!(record.confidential_proof.is_none());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+        }
+    }
 
     #[test]
     fn serializes_metering_batch_in_control_plane_shape() {
@@ -350,12 +594,14 @@ mod tests {
                 itl_ms: Some(7.5),
                 duration_ms: 512.0,
                 status: "ok".to_string(),
+                confidential_proof: None,
                 timestamp: 1_750_000_000_000,
             }],
         };
 
         let value = serde_json::to_value(payload).expect("payload should serialize");
 
+        assert!(value["records"][0].get("confidentialProof").is_none());
         assert_eq!(value["environmentId"], "env_test");
         assert_eq!(value["records"][0]["requestId"], "req_123");
         assert_eq!(

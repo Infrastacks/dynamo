@@ -52,6 +52,14 @@ pub const HPKE_HEADER_VERSION: &str = "x-infrastacks-hpke-version";
 pub const HPKE_HEADER_STREAM: &str = "x-infrastacks-hpke-stream";
 pub const HPKE_HEADER_KEY_EPOCH: &str = "x-infrastacks-key-epoch";
 pub const HPKE_HEADER_ENCLAVE_BINDING: &str = "x-infrastacks-enclave-binding";
+pub const HPKE_HEADER_REPLICA_ID: &str = "x-infrastacks-replica-id";
+
+pub fn replica_id(binding: &[u8; 32]) -> String {
+    let mut input = b"infrastacks-replica-v1\n".to_vec();
+    input.extend_from_slice(binding);
+    super::hex_lower(&sha256(&input)[..16])
+}
+
 pub const HPKE_REQUEST_ID_HEADER: &str = "x-infrastacks-request-id";
 pub const RECEIPT_REQUEST_HEADER: &str = "x-infrastacks-request-receipt";
 
@@ -60,7 +68,8 @@ pub const REQUEST_MAX_AGE_MS: i64 = 300_000;
 /// Requests issued further than this in the future are rejected.
 pub const REQUEST_MAX_FUTURE_SKEW_MS: i64 = 60_000;
 /// Most live request IDs one replica remembers.
-pub const REPLAY_CACHE_CAPACITY: usize = 65_536;
+pub const MAX_ENTRIES: usize = 65_536;
+pub const REPLAY_CACHE_CAPACITY: usize = MAX_ENTRIES;
 
 /// Inner request headers a client may seal. Everything else is refused.
 pub const INNER_HEADER_ALLOWLIST: &[&str] = &[
@@ -522,7 +531,7 @@ pub fn decode_base64_strict(value: &str) -> Option<Vec<u8>> {
     (b64().encode(&decoded) == value).then_some(decoded)
 }
 
-fn is_lower_hex(value: &str, len: usize) -> bool {
+pub(super) fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
@@ -944,19 +953,59 @@ impl ReplayError {
     }
 }
 
+/// Implementations must atomically check freshness, reject duplicates and reserve.
+/// The timestamped variant preserves the authenticated issue time across rollback.
+pub trait ReplayStore: Send + Sync + std::fmt::Debug {
+    fn reserve_scoped(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ReplayError>;
+    fn reserve_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ReplayError>;
+}
+
+type ReplayKey = ([u8; 32], String);
+
 /// Replay state guarded by one lock.
 #[derive(Debug, Default)]
 struct ReplayEntries {
     /// Request ID to inclusive expiry.
-    by_id: HashMap<String, i64>,
+    by_id: HashMap<ReplayKey, i64>,
     /// The same entries ordered by expiry; the first is the earliest.
-    by_expiry: BTreeSet<(i64, String)>,
+    by_expiry: BTreeSet<(i64, ReplayKey)>,
     /// The largest `now_ms` seen. It never decreases, so a clock rollback
     /// cannot make an evicted request fresh again.
     high_water_ms: i64,
+    anchor: Option<std::time::Instant>,
 }
 
 impl ReplayEntries {
+    // Project all expiry deadlines onto one monotonic timeline. During rollback
+    // advance freshness and eviction together, even if the wall clock stops.
+    fn advance(&mut self, wall_ms: i64) -> i64 {
+        let now = std::time::Instant::now();
+        let anchor = self.anchor.get_or_insert(now);
+        let elapsed = now
+            .duration_since(*anchor)
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let projected = self.high_water_ms.saturating_add(elapsed);
+        if wall_ms > projected {
+            self.high_water_ms = wall_ms;
+            *anchor = now;
+            wall_ms
+        } else {
+            projected
+        }
+    }
+
     /// Remove every entry whose expiry is before `now_ms`. The expiry itself is still live.
     fn prune(&mut self, now_ms: i64) {
         while let Some((expiry, _)) = self.by_expiry.first()
@@ -971,7 +1020,7 @@ impl ReplayEntries {
 
 /// Per-replica replay cache of authenticated request IDs.
 ///
-/// One guard belongs to one enclave identity. An entry lives until
+/// One guard covers all active enclave bindings. An entry lives until
 /// `issuedAtMs + 300_000 + 60_000` inclusive, so a request stays unreplayable
 /// for as long as it is fresh. Live entries are never evicted. Freshness and
 /// eviction use a nondecreasing time high-water mark, so a backward clock step
@@ -998,7 +1047,7 @@ fn expiry_of(issued_at_ms: i64) -> i64 {
 impl ReplayGuard {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity,
+            capacity: capacity.min(MAX_ENTRIES),
             entries: Mutex::new(ReplayEntries::default()),
         }
     }
@@ -1019,36 +1068,36 @@ impl ReplayGuard {
         issued_at_ms: i64,
         now_ms: i64,
     ) -> Result<(), ReplayError> {
-        let mut entries = self.lock();
-        entries.high_water_ms = entries.high_water_ms.max(now_ms);
-        let now_ms = entries.high_water_ms;
-        Self::admit(
-            &mut entries,
-            self.capacity,
-            request_id,
-            issued_at_ms,
-            now_ms,
-        )
+        self.reserve_scoped_at(&[0; 32], request_id, issued_at_ms, now_ms)
     }
 
-    /// Record a request ID that carries no signed issue time (Direct TLS).
-    /// The issue time is the high-water mark, so the entry is always fresh.
+    /// Direct TLS has no authenticated binding. Keep its scope across rotations.
     pub fn reserve(&self, request_id: &str, now_ms: i64) -> Result<(), ReplayError> {
-        let mut entries = self.lock();
-        entries.high_water_ms = entries.high_water_ms.max(now_ms);
-        let now_ms = entries.high_water_ms;
-        Self::admit(&mut entries, self.capacity, request_id, now_ms, now_ms)
+        self.reserve_scoped(&[0; 32], request_id, now_ms)
+    }
+
+    pub fn reserve_scoped(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        self.admit(scope, request_id, None, now_ms)
     }
 
     fn admit(
-        entries: &mut ReplayEntries,
-        capacity: usize,
+        &self,
+        scope: &[u8; 32],
         request_id: &str,
-        issued_at_ms: i64,
-        now_ms: i64,
+        issued: Option<i64>,
+        wall_ms: i64,
     ) -> Result<(), ReplayError> {
+        let key = (*scope, request_id.to_owned());
+        let mut entries = self.lock();
+        let now_ms = entries.advance(wall_ms);
+        let issued_at_ms = issued.unwrap_or(now_ms);
         entries.prune(now_ms);
-        if entries.by_id.contains_key(request_id) {
+        if entries.by_id.contains_key(&key) {
             return Err(ReplayError::Duplicate);
         }
         if now_ms > issued_at_ms.saturating_add(REQUEST_MAX_AGE_MS)
@@ -1057,12 +1106,12 @@ impl ReplayGuard {
             return Err(ReplayError::Stale);
         }
         // After the prune, every entry is live: a full cache refuses at once.
-        if entries.by_id.len() >= capacity {
+        if entries.by_id.len() >= self.capacity {
             return Err(ReplayError::AtCapacity);
         }
         let expiry = expiry_of(issued_at_ms);
-        entries.by_id.insert(request_id.to_string(), expiry);
-        entries.by_expiry.insert((expiry, request_id.to_string()));
+        entries.by_id.insert(key.clone(), expiry);
+        entries.by_expiry.insert((expiry, key));
         Ok(())
     }
 
@@ -1077,6 +1126,26 @@ impl ReplayGuard {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl ReplayStore for ReplayGuard {
+    fn reserve_scoped(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        ReplayGuard::reserve_scoped(self, scope, request_id, now_ms)
+    }
+    fn reserve_scoped_at(
+        &self,
+        scope: &[u8; 32],
+        request_id: &str,
+        issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ReplayError> {
+        self.admit(scope, request_id, Some(issued_at_ms), now_ms)
     }
 }
 
@@ -2154,6 +2223,46 @@ mod tests {
         assert_eq!(
             plaintext,
             br#"{"version":1,"requestId":"0123456789abcdef0123456789abcdef","status":200,"body":"ok"}"#
+        );
+    }
+
+    #[test]
+    fn replica_id_hashes_raw_binding_bytes() {
+        assert_eq!(replica_id(&[0xab; 32]), "34440361f11eb29012eed00f92c878bd");
+    }
+
+    #[test]
+    fn monotonic_expiry_keeps_evicted_envelopes_stale_after_rollback() {
+        let guard = ReplayGuard::with_capacity(1);
+        guard.reserve_scoped_at(&[1; 32], "old", 500, 500).unwrap();
+        guard.lock().anchor = Some(std::time::Instant::now() - std::time::Duration::from_secs(361));
+        guard.reserve_scoped(&[1; 32], "new", 100).unwrap();
+        assert_eq!(
+            guard.reserve_scoped_at(&[1; 32], "old", 500, 500),
+            Err(ReplayError::Stale)
+        );
+    }
+
+    #[test]
+    fn scoped_replay_is_atomic_and_capacity_is_shared() {
+        let guard = ReplayGuard::with_capacity(2);
+        let store: &dyn ReplayStore = &guard;
+        store.reserve_scoped(&[1; 32], "id", 100).unwrap();
+        assert_eq!(
+            store.reserve_scoped(&[1; 32], "id", 50),
+            Err(ReplayError::Duplicate)
+        );
+        store.reserve_scoped(&[2; 32], "id", 100).unwrap();
+        let error = store
+            .reserve_scoped(&[3; 32], "id", 100)
+            .unwrap_err()
+            .reject();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "hpke_replay_cache_full");
+        store.reserve_scoped(&[3; 32], "id", 400_100).unwrap();
+        assert_eq!(
+            store.reserve_scoped_at(&[1; 32], "id", 100, 100),
+            Err(ReplayError::Stale)
         );
     }
 

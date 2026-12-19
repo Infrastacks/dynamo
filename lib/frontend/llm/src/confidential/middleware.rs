@@ -34,19 +34,20 @@ use super::enclave_guardrail::{
 use super::guardrails::GuardrailMode;
 use super::hex_lower;
 use super::hpke::{
-    HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_KEY_EPOCH, HPKE_HEADER_STREAM,
-    HPKE_HEADER_VERSION, HPKE_MAX_ENVELOPE_BYTES, HPKE_MAX_SSE_LINE_BYTES, HPKE_MAX_STREAM_CHUNKS,
-    HPKE_REQUEST_ID_HEADER, HpkeReject, HpkeStreamSealer, KeySchedule, OpenConfig, OuterRequest,
-    RECEIPT_REQUEST_HEADER, StreamRecord, check_outer_headers, fresh_response_salt,
-    inner_response_fields, looks_like_hpke, max_buffered_plaintext_bytes, open_parsed,
-    parse_envelope, seal_buffered_response,
+    HPKE_CONTENT_TYPE, HPKE_HEADER_ENCLAVE_BINDING, HPKE_HEADER_KEY_EPOCH, HPKE_HEADER_REPLICA_ID,
+    HPKE_HEADER_STREAM, HPKE_HEADER_VERSION, HPKE_MAX_ENVELOPE_BYTES, HPKE_MAX_SSE_LINE_BYTES,
+    HPKE_MAX_STREAM_CHUNKS, HPKE_REQUEST_ID_HEADER, HpkeReject, HpkeStreamSealer, KeySchedule,
+    OpenConfig, OuterRequest, RECEIPT_REQUEST_HEADER, ReplayStore, StreamRecord,
+    check_outer_headers, fresh_response_salt, inner_response_fields, looks_like_hpke,
+    max_buffered_plaintext_bytes, open_parsed, parse_envelope, replica_id, seal_buffered_response,
 };
 use super::padding::{HPKE_PADDING_HEADER, JitterBudget, PaddingPolicy};
 use super::receipts::{
     GuardrailVerdict, RECEIPT_HEADER, ReceiptPayload, SignedReceipt, compute_request_id_hash,
-    sign_receipt,
+    sign_metering_proof, sign_receipt,
 };
 use super::{ConfidentialState, EnclaveIdentity};
+use crate::http::service::metering::{CONFIDENTIAL_METERING, ConfidentialMetering};
 
 /// Largest plaintext JSON body accepted on the direct-TLS path.
 pub const DIRECT_MAX_BODY_BYTES: usize = HPKE_MAX_ENVELOPE_BYTES;
@@ -130,6 +131,10 @@ fn with_binding(identity: &EnclaveIdentity, mut response: Response) -> Response 
     if let Ok(value) = HeaderValue::from_str(identity.binding_hex()) {
         headers.insert(HPKE_HEADER_ENCLAVE_BINDING, value);
     }
+    headers.insert(
+        HPKE_HEADER_REPLICA_ID,
+        HeaderValue::from_str(&replica_id(identity.binding())).expect("hex replica ID"),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
@@ -207,7 +212,17 @@ fn make_receipt(
         timestamp_ms: now_ms().max(1) as u64,
     };
     sign_receipt(&payload, ecdsa, identity.pq_receipt_key())
-        .map(Some)
+        .and_then(|receipt| {
+            if let Ok(context) = CONFIDENTIAL_METERING.try_with(Arc::clone) {
+                context.attach(sign_metering_proof(
+                    ecdsa,
+                    &receipt,
+                    identity.key_epoch(),
+                    payload.timestamp_ms,
+                )?)?;
+            }
+            Ok(Some(receipt))
+        })
         .map_err(|_| {
             tracing::error!(
                 error_code = "receipt_signing_failed",
@@ -643,11 +658,21 @@ pub async fn confidential_middleware(
     if request.method() != Method::POST {
         return plain_error(&state, StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     }
-    if looks_like_hpke(request.headers()) {
-        hpke_request(state, route, request, next).await
-    } else {
-        direct_request(state, route, request, next).await
-    }
+    CONFIDENTIAL_METERING
+        .scope(Arc::new(ConfidentialMetering::default()), async {
+            let _registration = dynamo_runtime::logging::current_span_request_id().and_then(|id| {
+                CONFIDENTIAL_METERING
+                    .try_with(|context| context.register(id))
+                    .ok()
+                    .flatten()
+            });
+            if looks_like_hpke(request.headers()) {
+                hpke_request(state, route, request, next).await
+            } else {
+                direct_request(state, route, request, next).await
+            }
+        })
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -890,11 +915,12 @@ async fn hpke_request(
         Ok(opened) => opened,
         Err(r) => return reject(r),
     };
-    if let Err(replay) =
-        state
-            .replay_guard()
-            .check_and_insert(&opened.request_id, opened.issued_at_ms, now)
-    {
+    if let Err(replay) = state.replay_guard().reserve_scoped_at(
+        identity.binding(),
+        &opened.request_id,
+        opened.issued_at_ms,
+        now_ms(),
+    ) {
         return reject(replay.reject());
     }
     let inner_headers = opened.headers;
@@ -1092,7 +1118,12 @@ fn hpke_stream_response(
         jitter: JitterBudget::new(sealer.padding.map_or(0, |p| p.max_jitter_ms)),
         tx,
     };
-    tokio::spawn(task.run(response.into_body()));
+    let stream = task.run(response.into_body());
+    if let Ok(context) = CONFIDENTIAL_METERING.try_with(Arc::clone) {
+        tokio::spawn(CONFIDENTIAL_METERING.scope(context, stream));
+    } else {
+        tokio::spawn(stream);
+    }
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     sse_response(&sealer.identity, body)
 }
@@ -1155,6 +1186,7 @@ impl StreamTask {
     }
 
     async fn finish(&mut self, verdict: GuardrailVerdict, tokens: (u64, u64)) {
+        let tokens = stream_counts(tokens);
         match make_receipt(
             &self.state,
             &self.identity,
@@ -1342,12 +1374,12 @@ async fn direct_request(
     let Ok(request_id) = direct_request_id(request.headers()) else {
         return plain_error(&state, StatusCode::BAD_REQUEST, "invalid_request_id");
     };
+    let identity = state.identity();
     if let Err(replay) = state.replay_guard().reserve(&request_id, now_ms()) {
         let reject = replay.reject();
         return plain_error(&state, reject.status, reject.code);
     }
     let guardrail = state.guardrail().cloned();
-    let identity = state.identity();
     let receipts = identity.receipt_signing_key().is_some();
     if guardrail.is_none() && !receipts {
         let response = next.run(request).await;
@@ -1358,7 +1390,11 @@ async fn direct_request(
     }
     let (parts, body) = request.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, DIRECT_MAX_BODY_BYTES).await else {
-        return error_for_identity(&identity, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        return error_for_identity(
+            &identity,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+        );
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return error_for_identity(&identity, StatusCode::BAD_REQUEST, "invalid_json_body");
@@ -1410,7 +1446,7 @@ async fn direct_request(
 
     if stream && status == StatusCode::OK && is_event_stream(&response) {
         let Some(client) = guardrail else {
-            // No guardrail: release as generated, with a receipt signed at header time.
+            // Sign at header time and release the stream as generated.
             let verdict = decide(mode, input, None).verdict;
             let Ok(receipt) = make_receipt(&state, &identity, &request_id, verdict, (0, 0), false)
             else {
@@ -1502,6 +1538,19 @@ async fn direct_request(
     response
 }
 
+fn stream_counts(tokens: (u64, u64)) -> (u64, u64) {
+    // Stream usage events are optional.
+    if tokens == (0, 0) {
+        CONFIDENTIAL_METERING
+            .try_with(|c| c.counts())
+            .ok()
+            .flatten()
+            .unwrap_or(tokens)
+    } else {
+        tokens
+    }
+}
+
 /// The SSE body released on Direct TLS: only validated events, framed here.
 /// Messages and Responses events get an `event:` line from their validated
 /// `type`. The `[DONE]` marker is generated here when the upstream ended with one.
@@ -1570,7 +1619,7 @@ async fn direct_guarded_stream(
     let tokens = if decision.withhold {
         (0, 0)
     } else {
-        stream_usage_tokens(&inspected.events)
+        stream_counts(stream_usage_tokens(&inspected.events))
     };
     let Ok(receipt) = make_receipt(state, identity, request_id, decision.verdict, tokens, false)
     else {
@@ -1855,6 +1904,13 @@ mod tests {
     }
 
     fn assert_binding(h: &Harness, headers: &HeaderMap) {
+        let mut bytes = b"infrastacks-replica-v1\n".to_vec();
+        bytes.extend_from_slice(h.state.identity().binding());
+        let expected = hex_lower(&super::super::identity::sha256(&bytes)[..16]);
+        assert_eq!(
+            headers.get(HPKE_HEADER_REPLICA_ID).unwrap(),
+            expected.as_str()
+        );
         assert_eq!(
             headers.get(HPKE_HEADER_ENCLAVE_BINDING).unwrap(),
             h.state.identity().binding_hex()
@@ -2278,6 +2334,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metered_direct_stream_signs_headers_and_records_final_usage() {
+        use crate::http::service::metering::{MeteringCollector, MeteringGuard};
+        let h = harness(Setup {
+            direct_tls: true,
+            ..Default::default()
+        })
+        .await;
+        let (collector, mut rx) = MeteringCollector::test_channel();
+        let app = upstream_app(&h, move || {
+            let guard =
+                MeteringGuard::new(collector.clone(), "private".into(), "model".into(), None);
+            let stream =
+                tokio_stream::once(Ok::<_, Infallible>(Bytes::from_static(b"data: [DONE]\n\n")));
+            let body = Body::from_stream(tokio_stream::StreamExt::map(stream, move |frame| {
+                guard.record_tokens(5, 3);
+                frame
+            }));
+            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        });
+        let id = request_id(8);
+        let (status, headers, _) =
+            send_to(app, direct_http(chat_body("private", true), Some(&id))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_binding(&h, &headers);
+        let receipt = decode_receipt_header(headers[RECEIPT_HEADER].to_str().unwrap());
+        let payload = check_receipt(&h, &receipt, &id);
+        assert_eq!((payload.input_tokens, payload.output_tokens), (0, 0));
+        let record = rx.try_recv().unwrap();
+        assert_eq!((record.input_tokens, record.output_tokens), (5, 3));
+        assert!(record.confidential_proof.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn direct_tls_carries_an_unencrypted_receipt_header() {
         let h = harness(Setup {
             direct_tls: true,
@@ -2511,6 +2601,39 @@ mod tests {
         assert!(logs.contains("guardrail_blocked_input"), "{logs}");
     }
 
+    #[tokio::test]
+    async fn direct_metered_stream_returns_headers_before_body_completion() {
+        use crate::http::service::metering::{MeteringCollector, MeteringGuard};
+        let h = harness(Setup {
+            direct_tls: true,
+            ..Default::default()
+        })
+        .await;
+        let (collector, _rx) = MeteringCollector::test_channel();
+        let app = upstream_app(&h, move || {
+            let _guard =
+                MeteringGuard::new(collector.clone(), "private".into(), "model".into(), None);
+            let mut response = sse_body("");
+            *response.body_mut() =
+                Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>());
+            response
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(direct_http(chat_body("x", true), None)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(RECEIPT_HEADER));
+    }
+
+    #[test]
+    fn stream_counts_without_task_scope() {
+        assert_eq!(stream_counts((0, 0)), (0, 0));
+    }
+
     /// Audit B1: Direct TLS releases only validated events, framed locally.
     #[tokio::test]
     async fn direct_stream_releases_only_validated_events() {
@@ -2742,20 +2865,20 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(h.calls.load(Ordering::SeqCst), 1);
         }
-        // One namespace: an HPKE request ID cannot be replayed over Direct TLS.
+    }
+
+    #[tokio::test]
+    async fn direct_replay_survives_identity_rotation() {
         let h = harness(Setup {
             direct_tls: true,
             ..Default::default()
         })
         .await;
-        let sent = seal(&h, 53, false, false, None, &chat_body("x", false));
-        let (status, _, _) = send(&h, hpke_http(&sent, false, "/v1/chat/completions")).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _, body) = send(
-            &h,
-            direct_http(chat_body("x", false), Some(&sent.request_id)),
-        )
-        .await;
+        let id = request_id(53);
+        let request = || direct_http(chat_body("x", false), Some(&id));
+        assert_eq!(send(&h, request()).await.0, StatusCode::OK);
+        h.state.rotate_identity().unwrap();
+        let (status, _, body) = send(&h, request()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error_code(&body), "hpke_replay");
         assert_eq!(h.calls.load(Ordering::SeqCst), 1);

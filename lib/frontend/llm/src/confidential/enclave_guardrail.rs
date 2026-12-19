@@ -12,6 +12,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use aws_lc_rs::digest;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +25,184 @@ pub const GUARDRAIL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const PER_REQUEST_BUFFER_LIMIT: usize = 16 * 1024 * 1024;
 /// Largest output all requests together may buffer before release.
 pub const AGGREGATE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Decoded media limits for one part and for the entire input.
+pub const MAX_MEDIA_PART_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MEDIA_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_MEDIA_PARTS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Image,
+    Audio,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct MediaPart {
+    pub kind: MediaKind,
+    pub media_type: String,
+    pub sha256: String,
+    pub byte_len: usize,
+    pub data_base64: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtractedInput {
+    pub text: String,
+    pub media: Vec<MediaPart>,
+}
+
+// Keep request contents out of diagnostic output, including assertion failures.
+impl std::fmt::Debug for ExtractedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractedInput")
+            .field("media_count", &self.media.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for MediaPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaPart")
+            .field("kind", &self.kind)
+            .field("byte_len", &self.byte_len)
+            .finish_non_exhaustive()
+    }
+}
+
+// Check the encoded length before allocating a decode buffer. Padding can
+// make the same encoded length represent up to two extra decoded bytes.
+fn validate_media(
+    kind: MediaKind,
+    mime: &str,
+    data: &str,
+    total: &mut usize,
+) -> Result<(usize, String), NonTextContent> {
+    let limit = MAX_MEDIA_PART_BYTES.min(MAX_MEDIA_TOTAL_BYTES - *total);
+    if data.is_empty() || data.len() > limit.div_ceil(3) * 4 {
+        return Err(NonTextContent);
+    }
+    let bytes = STANDARD.decode(data).map_err(|_| NonTextContent)?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(NonTextContent);
+    }
+    let valid = match (kind, mime) {
+        (MediaKind::Image, "image/png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        (MediaKind::Image, "image/jpeg") => bytes.starts_with(b"\xff\xd8\xff"),
+        (MediaKind::Image, "image/gif") => {
+            bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+        }
+        (MediaKind::Image, "image/webp") => {
+            bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+        }
+        (MediaKind::Audio, "audio/wav") => {
+            bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
+        }
+        (MediaKind::Audio, "audio/mpeg") => {
+            bytes.starts_with(b"ID3")
+                || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+        }
+        (MediaKind::Audio, "audio/ogg") => bytes.starts_with(b"OggS"),
+        (MediaKind::Audio, "audio/webm") => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        _ => false,
+    };
+    if !valid {
+        return Err(NonTextContent);
+    }
+    *total += bytes.len();
+    Ok((
+        bytes.len(),
+        super::hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref()),
+    ))
+}
+
+#[derive(Default)]
+struct MediaCollector {
+    route: Option<InferenceRoute>,
+    parts: Vec<MediaPart>,
+    total: usize,
+}
+
+fn inline_uri(kind: MediaKind, url: &Value) -> Result<(MediaKind, &str, &str), NonTextContent> {
+    let (mime, data) = url
+        .as_str()
+        .and_then(|s| s.strip_prefix("data:"))
+        .and_then(|s| s.split_once(";base64,"))
+        .ok_or(NonTextContent)?;
+    Ok((kind, mime, data))
+}
+
+fn check_media_keys(value: &Value, allowed: &[&str]) -> Extract {
+    let object = value.as_object().ok_or(NonTextContent)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(NonTextContent);
+    }
+    Ok(())
+}
+
+impl MediaCollector {
+    fn add(&mut self, part: &Value) -> Extract {
+        use InferenceRoute::*;
+        if self.parts.len() >= MAX_MEDIA_PARTS {
+            return Err(NonTextContent);
+        }
+        let (kind, mime, data) = match (self.route.ok_or(NonTextContent)?, part["type"].as_str()) {
+            (ChatCompletions, Some("image_url")) => {
+                check_media_keys(part, &["type", "image_url"])?;
+                check_media_keys(&part["image_url"], &["url", "detail"])?;
+                inline_uri(MediaKind::Image, &part["image_url"]["url"])?
+            }
+            (Responses, Some("input_image")) if part.get("file_id").is_none_or(Value::is_null) => {
+                check_media_keys(part, &["type", "image_url", "detail", "file_id"])?;
+                inline_uri(MediaKind::Image, &part["image_url"])?
+            }
+            (ChatCompletions, Some("audio_url")) => {
+                check_media_keys(part, &["type", "audio_url"])?;
+                check_media_keys(&part["audio_url"], &["url"])?;
+                inline_uri(MediaKind::Audio, &part["audio_url"]["url"])?
+            }
+            (ChatCompletions | Responses, Some("input_audio")) => {
+                check_media_keys(part, &["type", "input_audio"])?;
+                let audio = &part["input_audio"];
+                check_media_keys(audio, &["format", "data"])?;
+                let mime = match audio["format"].as_str() {
+                    Some("wav") => "audio/wav",
+                    Some("mp3") => "audio/mpeg",
+                    _ => return Err(NonTextContent),
+                };
+                (
+                    MediaKind::Audio,
+                    mime,
+                    audio["data"].as_str().ok_or(NonTextContent)?,
+                )
+            }
+            (Messages, Some("image")) => {
+                check_media_keys(part, &["type", "source"])?;
+                let source = &part["source"];
+                check_media_keys(source, &["type", "media_type", "data"])?;
+                if source["type"] != "base64" {
+                    return Err(NonTextContent);
+                }
+                (
+                    MediaKind::Image,
+                    source["media_type"].as_str().ok_or(NonTextContent)?,
+                    source["data"].as_str().ok_or(NonTextContent)?,
+                )
+            }
+            _ => return Err(NonTextContent),
+        };
+        let (byte_len, sha256) = validate_media(kind, mime, data, &mut self.total)?;
+        self.parts.push(MediaPart {
+            kind,
+            media_type: mime.into(),
+            sha256,
+            byte_len,
+            data_base64: data.into(),
+        });
+        Ok(())
+    }
+}
 
 /// Which side of inference is evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -46,6 +226,8 @@ struct EvaluateRequest<'a> {
     model: &'a str,
     mode: &'a str,
     content: &'a str,
+    #[serde(skip_serializing_if = "<[MediaPart]>::is_empty")]
+    media: &'a [MediaPart],
 }
 
 #[derive(Deserialize)]
@@ -61,6 +243,7 @@ pub struct GuardrailClient {
     url: String,
     model: String,
     mode: GuardrailMode,
+    allow_multimodal: bool,
 }
 
 impl GuardrailClient {
@@ -81,6 +264,7 @@ impl GuardrailClient {
             url: format!("http://{}/v1/evaluate", policy.endpoint),
             model: policy.model.clone(),
             mode: policy.mode,
+            allow_multimodal: false,
         })
     }
 
@@ -90,11 +274,52 @@ impl GuardrailClient {
 
     /// Evaluate `content`. Every failure is [`SidecarVerdict::ErrorFailClosed`].
     pub async fn evaluate(&self, stage: Stage, content: &str) -> SidecarVerdict {
+        self.send(stage, content, &[]).await
+    }
+
+    pub fn with_multimodal(mut self, enabled: bool) -> Self {
+        self.allow_multimodal = enabled;
+        self
+    }
+
+    pub fn allows_multimodal(&self) -> bool {
+        self.allow_multimodal
+    }
+
+    /// Extract and evaluate input using this client's multimodal policy.
+    pub async fn evaluate_request(
+        &self,
+        route: InferenceRoute,
+        body: &Value,
+    ) -> Result<SidecarVerdict, NonTextContent> {
+        let input = extract_input_with_options(route, body, self.allow_multimodal)?;
+        Ok(self.evaluate_input(&input).await)
+    }
+
+    /// Recheck public fields before sending caller-constructed input.
+    pub async fn evaluate_input(&self, input: &ExtractedInput) -> SidecarVerdict {
+        if (!self.allow_multimodal && !input.media.is_empty())
+            || input.media.len() > MAX_MEDIA_PARTS
+        {
+            return SidecarVerdict::ErrorFailClosed;
+        }
+        let mut total = 0;
+        for part in &input.media {
+            match validate_media(part.kind, &part.media_type, &part.data_base64, &mut total) {
+                Ok((len, hash)) if len == part.byte_len && hash == part.sha256 => {}
+                _ => return SidecarVerdict::ErrorFailClosed,
+            }
+        }
+        self.send(Stage::Input, &input.text, &input.media).await
+    }
+
+    async fn send(&self, stage: Stage, content: &str, media: &[MediaPart]) -> SidecarVerdict {
         let request = EvaluateRequest {
             stage,
             model: &self.model,
             mode: self.mode.as_str(),
             content,
+            media,
         };
         let Ok(mut response) = self.client.post(&self.url).json(&request).send().await else {
             tracing::warn!(
@@ -210,8 +435,13 @@ fn push_json(out: &mut String, value: &Value) {
     }
 }
 
-/// A string, or an array of `{"type":"text","text":...}` parts (`text_types` names the accepted types).
-fn text_parts(out: &mut String, value: &Value, text_types: &[&str]) -> Extract {
+/// Accept text and any inline media enabled for this route.
+fn text_parts(
+    media: &mut MediaCollector,
+    out: &mut String,
+    value: &Value,
+    text_types: &[&str],
+) -> Extract {
     match value {
         Value::Null => Ok(()),
         Value::String(s) => {
@@ -223,7 +453,7 @@ fn text_parts(out: &mut String, value: &Value, text_types: &[&str]) -> Extract {
                 let kind = part.get("type").and_then(Value::as_str);
                 match (kind, part.get("text").and_then(Value::as_str)) {
                     (Some(kind), Some(text)) if text_types.contains(&kind) => push(out, text),
-                    _ => return Err(NonTextContent),
+                    _ => media.add(part)?,
                 }
             }
             Ok(())
@@ -261,7 +491,7 @@ fn tool_calls(out: &mut String, value: Option<&Value>) {
     }
 }
 
-fn anthropic_blocks(out: &mut String, value: &Value) -> Extract {
+fn anthropic_blocks(media: &mut MediaCollector, out: &mut String, value: &Value) -> Extract {
     match value {
         Value::String(s) => {
             push(out, s);
@@ -270,19 +500,20 @@ fn anthropic_blocks(out: &mut String, value: &Value) -> Extract {
         Value::Array(blocks) => {
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
-                    Some("text") => push_json(out, block.get("text").unwrap_or(&Value::Null)),
+                    Some("text") => push(out, block["text"].as_str().ok_or(NonTextContent)?),
                     Some("thinking") => {
-                        push_json(out, block.get("thinking").unwrap_or(&Value::Null))
+                        push(out, block["thinking"].as_str().ok_or(NonTextContent)?)
                     }
                     // Opaque encrypted data: the text guardrail cannot evaluate it.
                     Some("redacted_thinking") => return Err(NonTextContent),
+                    Some("image") => media.add(block)?,
                     Some("tool_use") => {
                         push_json(out, block.get("name").unwrap_or(&Value::Null));
                         push_json(out, block.get("input").unwrap_or(&Value::Null));
                     }
                     Some("tool_result") => {
                         if let Some(content) = block.get("content") {
-                            anthropic_blocks(out, content)?;
+                            anthropic_blocks(media, out, content)?;
                         }
                     }
                     _ => return Err(NonTextContent),
@@ -297,6 +528,19 @@ fn anthropic_blocks(out: &mut String, value: &Value) -> Extract {
 
 /// The request text the input guardrail evaluates.
 pub fn extract_input(route: InferenceRoute, body: &Value) -> Result<String, NonTextContent> {
+    extract_input_with_options(route, body, false).map(|input| input.text)
+}
+
+/// Extract text and optionally validate inline media across all input messages.
+pub fn extract_input_with_options(
+    route: InferenceRoute,
+    body: &Value,
+    allow_multimodal: bool,
+) -> Result<ExtractedInput, NonTextContent> {
+    let mut media = MediaCollector {
+        route: allow_multimodal.then_some(route),
+        ..Default::default()
+    };
     let mut out = String::new();
     match route {
         InferenceRoute::ChatCompletions => {
@@ -305,7 +549,9 @@ pub fn extract_input(route: InferenceRoute, body: &Value) -> Result<String, NonT
                 .and_then(Value::as_array)
                 .ok_or(NonTextContent)?
             {
+                let message = message.as_object().ok_or(NonTextContent)?;
                 text_parts(
+                    &mut media,
                     &mut out,
                     message.get("content").unwrap_or(&Value::Null),
                     &["text"],
@@ -333,14 +579,18 @@ pub fn extract_input(route: InferenceRoute, body: &Value) -> Result<String, NonT
         }
         InferenceRoute::Messages => {
             if let Some(system) = body.get("system") {
-                anthropic_blocks(&mut out, system)?;
+                anthropic_blocks(&mut media, &mut out, system)?;
             }
             for message in body
                 .get("messages")
                 .and_then(Value::as_array)
                 .ok_or(NonTextContent)?
             {
-                anthropic_blocks(&mut out, message.get("content").unwrap_or(&Value::Null))?;
+                anthropic_blocks(
+                    &mut media,
+                    &mut out,
+                    message.get("content").ok_or(NonTextContent)?,
+                )?;
             }
             if let Some(tools) = body.get("tools") {
                 push_json(&mut out, tools);
@@ -354,7 +604,7 @@ pub fn extract_input(route: InferenceRoute, body: &Value) -> Result<String, NonT
                 Value::String(s) => push(&mut out, s),
                 Value::Array(items) => {
                     for item in items {
-                        responses_input_item(&mut out, item)?;
+                        responses_input_item(&mut media, &mut out, item)?;
                     }
                 }
                 _ => return Err(NonTextContent),
@@ -364,12 +614,16 @@ pub fn extract_input(route: InferenceRoute, body: &Value) -> Result<String, NonT
             }
         }
     }
-    Ok(out)
+    Ok(ExtractedInput {
+        text: out,
+        media: media.parts,
+    })
 }
 
-fn responses_input_item(out: &mut String, item: &Value) -> Extract {
+fn responses_input_item(media: &mut MediaCollector, out: &mut String, item: &Value) -> Extract {
     match item.get("type").and_then(Value::as_str) {
         None | Some("message") => text_parts(
+            media,
             out,
             item.get("content").ok_or(NonTextContent)?,
             &["input_text", "output_text", "text"],
@@ -379,13 +633,15 @@ fn responses_input_item(out: &mut String, item: &Value) -> Extract {
             push_json(out, item.get("arguments").unwrap_or(&Value::Null));
             Ok(())
         }
-        // A string, or explicitly supported text parts. Any other part type is non-text.
+        // Tool outputs use the same media budget as message content.
         Some("function_call_output") => match item.get("output").ok_or(NonTextContent)? {
             Value::String(s) => {
                 push(out, s);
                 Ok(())
             }
-            parts @ Value::Array(_) => text_parts(out, parts, &["input_text", "output_text"]),
+            parts @ Value::Array(_) => {
+                text_parts(media, out, parts, &["input_text", "output_text"])
+            }
             _ => Err(NonTextContent),
         },
         _ => Err(NonTextContent),
@@ -452,6 +708,7 @@ pub fn extract_output(route: InferenceRoute, body: &Value) -> Result<String, Non
             {
                 let message = choice.get("message").ok_or(NonTextContent)?;
                 text_parts(
+                    &mut MediaCollector::default(),
                     &mut out,
                     message.get("content").unwrap_or(&Value::Null),
                     &["text"],
@@ -474,7 +731,11 @@ pub fn extract_output(route: InferenceRoute, body: &Value) -> Result<String, Non
         }
         InferenceRoute::Embeddings => {}
         InferenceRoute::Messages => {
-            anthropic_blocks(&mut out, body.get("content").ok_or(NonTextContent)?)?;
+            anthropic_blocks(
+                &mut MediaCollector::default(),
+                &mut out,
+                body.get("content").ok_or(NonTextContent)?,
+            )?;
         }
         InferenceRoute::Responses => {
             for item in body
@@ -1286,6 +1547,302 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    fn chat(parts: Value) -> Value {
+        json!({"messages":[{"role":"user","content":parts}]})
+    }
+
+    fn image_url(url: &str) -> Value {
+        json!({"type":"image_url","image_url":{"url":url}})
+    }
+
+    fn reject(route: InferenceRoute, body: Value) {
+        for enabled in [false, true] {
+            assert!(matches!(
+                extract_input_with_options(route, &body, enabled),
+                Err(NonTextContent)
+            ));
+        }
+    }
+
+    #[test]
+    fn multimodal_images() {
+        use InferenceRoute::*;
+        for (mime, bytes) in [
+            ("image/png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("image/jpeg", b"\xff\xd8\xff"),
+            ("image/webp", b"RIFF1234WEBP"),
+            ("image/gif", b"GIF87a"),
+            ("image/gif", b"GIF89a"),
+        ] {
+            let data = STANDARD.encode(bytes);
+            let uri = format!("data:{mime};base64,{data}");
+            for (route, body) in [
+                (
+                    ChatCompletions,
+                    chat(json!([{"type":"text","text":"describe"},image_url(&uri)])),
+                ),
+                (
+                    Responses,
+                    json!({"input":[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":uri}]}]}),
+                ),
+                (
+                    Messages,
+                    chat(
+                        json!([{"type":"text","text":"describe"},{"type":"image","source":{"type":"base64","media_type":mime,"data":data}}]),
+                    ),
+                ),
+            ] {
+                assert_eq!(extract_input(route, &body), Err(NonTextContent));
+                let input = extract_input_with_options(route, &body, true).unwrap();
+                assert_eq!(input.text, "describe");
+                assert_eq!(input.media.len(), 1);
+                let part = &input.media[0];
+                assert_eq!(part.kind, MediaKind::Image);
+                assert_eq!(part.byte_len, bytes.len());
+                assert_eq!(part.media_type, mime);
+                assert_eq!(part.data_base64, data);
+                assert_eq!(
+                    part.sha256,
+                    super::super::hex_lower(digest::digest(&digest::SHA256, bytes).as_ref())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multimodal_invalid_parts() {
+        use InferenceRoute::*;
+        for uri in [
+            "https://example.com/img.png",
+            "http://127.0.0.1/x.png",
+            "file:///tmp/x",
+            "data:image/svg+xml;base64,R0lGODlh",
+            "data:text/html;base64,R0lGODlh",
+            "data:application/octet-stream;base64,R0lGODlh",
+            "data:image/jpeg;base64,iVBORw0KGgo=",
+            "data:image/png;base64,YWJj",
+            "data:image/png;base64,iVBORw0KGgo!",
+            "data:image/png;base64,",
+            "data:image/png;base64,iVBORw0KGgp=",
+        ] {
+            reject(ChatCompletions, chat(json!([image_url(uri)])));
+            reject(
+                Responses,
+                json!({"input":[{"content":[{"type":"input_image","image_url":uri}]}]}),
+            );
+        }
+        for part in [
+            json!({"type":"redacted_thinking"}),
+            json!({"type":"document"}),
+            json!({"type":"pdf"}),
+            json!({"type":"unknown"}),
+            json!({"type":"image","source":{}}),
+            json!({"type":"image","source":{"type":"url","url":"https://example.com/img.png"}}),
+        ] {
+            reject(
+                Messages,
+                chat(json!([{"type":"tool_result","content":[part]}])),
+            );
+        }
+        for route in [ChatCompletions, Messages] {
+            reject(route, json!({"messages":[1,2]}));
+            reject(route, chat(json!([{"type":"text","text":[1,2]}])));
+        }
+        reject(
+            ChatCompletions,
+            chat(
+                json!([{"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(WAV),"url":"https://example.com/x"}}]),
+            ),
+        );
+        reject(Completions, json!({"prompt":[1,2]}));
+        reject(Embeddings, json!({"input":[[1,2]]}));
+        reject(Responses, json!({"input":[1,2]}));
+        reject(
+            ChatCompletions,
+            chat(json!([{"type":"input_audio","input_audio":{"format":"ogg","data":"YWJj"}}])),
+        );
+    }
+
+    const WAV: &[u8] = b"RIFF1234WAVE";
+
+    #[test]
+    fn multimodal_rejects_extra_media_keys() {
+        use InferenceRoute::*;
+        let uri = "data:image/gif;base64,R0lGODlh";
+        for (route, part, nested) in [
+            (ChatCompletions, image_url(uri), Some("image_url")),
+            (
+                Responses,
+                json!({"type":"input_image","image_url":uri}),
+                None,
+            ),
+            (
+                Messages,
+                json!({"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}),
+                Some("source"),
+            ),
+            (
+                ChatCompletions,
+                json!({"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(WAV)}}),
+                Some("input_audio"),
+            ),
+            (
+                ChatCompletions,
+                json!({"type":"audio_url","audio_url":{"url":"data:audio/mpeg;base64,SUQz"}}),
+                Some("audio_url"),
+            ),
+        ] {
+            let body = |part: Value| match route {
+                Responses => json!({"input":[{"role":"user","content":[part]}]}),
+                _ => chat(json!([part])),
+            };
+            assert!(extract_input_with_options(route, &body(part.clone()), true).is_ok());
+            for key in ["uuid", "unknown"] {
+                let mut outer = part.clone();
+                outer[key] = json!("cache-key-1");
+                reject(route, body(outer));
+                if let Some(field) = nested {
+                    let mut inner = part.clone();
+                    inner[field][key] = json!("cache-key-1");
+                    reject(route, body(inner));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multimodal_rejects_fake_wav() {
+        for bytes in [
+            b"GIF89a".as_slice(),
+            b"<html>",
+            b"#EXTM3U\nhttps://example.com/a",
+        ] {
+            let uri = format!("data:audio/wav;base64,{}", STANDARD.encode(bytes));
+            reject(
+                InferenceRoute::ChatCompletions,
+                chat(json!([{"type":"audio_url","audio_url":{"url":uri}}])),
+            );
+        }
+    }
+
+    #[test]
+    fn multimodal_audio_uris_are_type_checked() {
+        for (mime, bytes) in [
+            ("audio/wav", WAV),
+            ("audio/mpeg", b"ID3"),
+            ("audio/mpeg", b"\xff\xfb"),
+            ("audio/ogg", b"OggS"),
+            ("audio/webm", b"\x1a\x45\xdf\xa3"),
+            ("audio/flac", b"fLaC"),
+            ("image/gif", b"GIF89a"),
+        ] {
+            let uri = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+            let body = chat(json!([{"type":"audio_url","audio_url":{"url":uri}}]));
+            let route = InferenceRoute::ChatCompletions;
+            assert!(extract_input(route, &body).is_err());
+            let result = extract_input_with_options(route, &body, true);
+            if matches!(mime, "audio/flac" | "image/gif") {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().media[0].media_type, mime);
+            }
+        }
+    }
+
+    #[test]
+    fn multimodal_limits() {
+        use InferenceRoute::ChatCompletions;
+        let audio = |size| {
+            let mut bytes = WAV.to_vec();
+            bytes.resize(size, 0);
+            json!({"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(bytes)}})
+        };
+        reject(
+            ChatCompletions,
+            chat(json!([audio(MAX_MEDIA_PART_BYTES + 1)])),
+        );
+        let mut parts = vec![audio(WAV.len()); MAX_MEDIA_PARTS];
+        assert!(extract_input_with_options(ChatCompletions, &chat(json!(parts)), true).is_ok());
+        parts.push(audio(WAV.len()));
+        reject(ChatCompletions, chat(Value::Array(parts)));
+        let large = audio(MAX_MEDIA_PART_BYTES);
+        let mut body = json!({"messages":[{"content":[large]},{"content":[large]}]});
+        assert!(extract_input_with_options(ChatCompletions, &body, true).is_ok());
+        body["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(audio(WAV.len()));
+        reject(ChatCompletions, body);
+    }
+
+    fn audio_input() -> ExtractedInput {
+        let body = chat(
+            json!([{"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(WAV)}},
+            {"type":"input_audio","input_audio":{"format":"mp3","data":STANDARD.encode(b"ID3")}}]),
+        );
+        assert!(extract_input(InferenceRoute::ChatCompletions, &body).is_err());
+        extract_input_with_options(InferenceRoute::ChatCompletions, &body, true).unwrap()
+    }
+
+    #[test]
+    fn multimodal_audio_and_wire_format() {
+        let input = audio_input();
+        assert_eq!(input.media[0].media_type, "audio/wav");
+        assert_eq!(input.media[1].media_type, "audio/mpeg");
+        assert_eq!(
+            input.media[0].sha256,
+            "4868c0f06b559fe7da167e8f96d9fd1062f44ecad50708f8eb15adf73e5f0778"
+        );
+        let mut request = EvaluateRequest {
+            stage: Stage::Input,
+            model: "m",
+            mode: "enforce",
+            content: "x",
+            media: &[],
+        };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"stage":"input","model":"m","mode":"enforce","content":"x"}"#
+        );
+        request.media = &input.media;
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["media"][0]["kind"], "audio");
+        assert_eq!(wire["media"][1]["data_base64"], "SUQz");
+    }
+
+    #[tokio::test]
+    async fn multimodal_sidecar_requires_opt_in_and_valid_metadata() {
+        let mut input = audio_input();
+        let (addr, calls) = test_sidecar::spawn(test_sidecar::Behavior::Allow).await;
+        let client = GuardrailClient::new(&policy(addr, 1000)).unwrap();
+        assert!(!client.allows_multimodal());
+        let body = chat(json!([image_url("data:image/gif;base64,R0lGODlh")]));
+        let route = InferenceRoute::ChatCompletions;
+        assert_eq!(
+            client.evaluate_request(route, &body).await,
+            Err(NonTextContent)
+        );
+        assert_eq!(
+            client.evaluate_input(&input).await,
+            SidecarVerdict::ErrorFailClosed
+        );
+        assert!(calls.0.lock().unwrap().is_empty());
+        let client = client.with_multimodal(true);
+        assert!(client.allows_multimodal());
+        input.media[0].byte_len += 1;
+        assert_eq!(
+            client.evaluate_input(&input).await,
+            SidecarVerdict::ErrorFailClosed
+        );
+        assert!(calls.0.lock().unwrap().is_empty());
+        assert_eq!(
+            client.evaluate_request(route, &body).await,
+            Ok(SidecarVerdict::Allow)
+        );
+        input.media[0].byte_len -= 1;
+        assert_eq!(client.evaluate_input(&input).await, SidecarVerdict::Allow);
+    }
 
     fn policy(endpoint: std::net::SocketAddr, timeout_ms: u64) -> GuardrailPolicy {
         GuardrailPolicy {

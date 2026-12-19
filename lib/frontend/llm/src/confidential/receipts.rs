@@ -17,6 +17,8 @@ use super::hpke::decode_base64_strict;
 use super::identity::sha256;
 use super::padding::{JsonValue, MAX_SAFE_INTEGER, has_duplicate_keys, write_json_string};
 
+pub const METERING_SIGNING_DOMAIN: &[u8] = b"infrastacks-metering-v1\n";
+pub const RECEIPT_HASH_DOMAIN: &[u8] = b"infrastacks-receipt-hash-v1\n";
 pub const RECEIPT_SCHEMA_VERSION: &str = "1";
 pub const RECEIPT_ALGORITHM_CLASSICAL: &str = "ES256";
 pub const RECEIPT_ALGORITHM_PQ_HYBRID: &str = "ES256+ML-DSA-65";
@@ -255,6 +257,161 @@ impl SignedReceipt {
     pub fn to_header_value(&self) -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.json.to_compact())
     }
+}
+
+/// Commit to the complete signed object, including both hybrid signatures.
+pub fn compute_receipt_hash(receipt: &SignedReceipt) -> String {
+    fn sort(value: &mut JsonValue) {
+        if let JsonValue::Object(fields) = value {
+            fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (_, child) in fields {
+                sort(child);
+            }
+        }
+    }
+    let mut json = receipt.json.clone();
+    sort(&mut json);
+    let mut input = RECEIPT_HASH_DOMAIN.to_vec();
+    input.extend_from_slice(json.to_compact().as_bytes());
+    hex_lower(&sha256(&input))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfidentialMeteringProof {
+    pub receipt_hash: String,
+    pub request_id_hash: String,
+    pub enclave_binding: String,
+    pub key_epoch: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub timestamp_ms: u64,
+    pub algorithm: String,
+    pub signature_base64: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MeteringVerifyError {
+    #[error("invalid metering fields")]
+    Fields,
+    #[error("invalid metering signature")]
+    Signature,
+    #[error("metering proof does not match receipt")]
+    Mismatch,
+}
+
+impl ConfidentialMeteringProof {
+    fn signing_input(&self) -> Result<Vec<u8>, MeteringVerifyError> {
+        if self.timestamp_ms == 0
+            || self.algorithm != RECEIPT_ALGORITHM_CLASSICAL
+            || [
+                &self.receipt_hash,
+                &self.request_id_hash,
+                &self.enclave_binding,
+            ]
+            .iter()
+            .any(|s| !super::hpke::is_lower_hex(s, 64))
+            || [
+                self.key_epoch,
+                self.input_tokens,
+                self.output_tokens,
+                self.timestamp_ms,
+            ]
+            .iter()
+            .any(|&n| n > MAX_SAFE_INTEGER as u64)
+        {
+            return Err(MeteringVerifyError::Fields);
+        }
+        // Lexicographic order, excluding only signatureBase64.
+        let json = JsonValue::object([
+            ("algorithm", JsonValue::str(&self.algorithm)),
+            ("enclaveBinding", JsonValue::str(&self.enclave_binding)),
+            ("inputTokens", JsonValue::Int(self.input_tokens as i64)),
+            ("keyEpoch", JsonValue::Int(self.key_epoch as i64)),
+            ("outputTokens", JsonValue::Int(self.output_tokens as i64)),
+            ("receiptHash", JsonValue::str(&self.receipt_hash)),
+            ("requestIdHash", JsonValue::str(&self.request_id_hash)),
+            ("timestampMs", JsonValue::Int(self.timestamp_ms as i64)),
+        ]);
+        let mut input = METERING_SIGNING_DOMAIN.to_vec();
+        input.extend_from_slice(json.to_compact().as_bytes());
+        Ok(input)
+    }
+}
+
+fn signed_payload(receipt: &SignedReceipt) -> Result<ReceiptPayload, MeteringVerifyError> {
+    receipt
+        .json
+        .get("payload")
+        .and_then(parse_receipt_payload)
+        .ok_or(MeteringVerifyError::Fields)
+}
+
+pub fn sign_metering_proof(
+    signing_key: &EcdsaKeyPair,
+    receipt: &SignedReceipt,
+    key_epoch: u64,
+    timestamp_ms: u64,
+) -> anyhow::Result<ConfidentialMeteringProof> {
+    let payload = signed_payload(receipt)?;
+    let mut proof = ConfidentialMeteringProof {
+        receipt_hash: compute_receipt_hash(receipt),
+        request_id_hash: payload.request_id_hash,
+        enclave_binding: payload.enclave_binding,
+        key_epoch,
+        input_tokens: payload.input_tokens,
+        output_tokens: payload.output_tokens,
+        timestamp_ms,
+        algorithm: RECEIPT_ALGORITHM_CLASSICAL.into(),
+        signature_base64: String::new(),
+    };
+    let raw = signing_key
+        .sign(&SystemRandom::new(), &proof.signing_input()?)
+        .map_err(|_| MeteringVerifyError::Signature)?;
+    let mut sig: [u8; 64] = raw.as_ref().try_into()?;
+    normalize_low_s(&mut sig);
+    anyhow::ensure!(is_canonical_low_s(&sig), MeteringVerifyError::Signature);
+    proof.signature_base64 = base64::engine::general_purpose::STANDARD.encode(sig);
+    Ok(proof)
+}
+
+/// Authenticate the proof alone. Use verify_metering_receipt for a supplied receipt.
+pub fn verify_metering_proof(
+    public_key_sec1: &[u8],
+    proof: &ConfidentialMeteringProof,
+) -> Result<(), MeteringVerifyError> {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    let input = proof.signing_input()?;
+    if proof.signature_base64.len() != 88 {
+        return Err(MeteringVerifyError::Signature);
+    }
+    let sig: [u8; 64] = decode_base64_strict(&proof.signature_base64)
+        .and_then(|s| s.try_into().ok())
+        .filter(is_canonical_low_s)
+        .ok_or(MeteringVerifyError::Signature)?;
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public_key_sec1)
+        .verify(&input, &sig)
+        .map_err(|_| MeteringVerifyError::Signature)
+}
+
+/// Reconcile an authenticated proof with the exact signed receipt.
+pub fn verify_metering_receipt(
+    public_key_sec1: &[u8],
+    proof: &ConfidentialMeteringProof,
+    receipt: &SignedReceipt,
+) -> Result<(), MeteringVerifyError> {
+    verify_metering_proof(public_key_sec1, proof)?;
+    let payload = signed_payload(receipt)?;
+    if proof.receipt_hash != compute_receipt_hash(receipt)
+        || proof.request_id_hash != payload.request_id_hash
+        || proof.enclave_binding != payload.enclave_binding
+        || proof.input_tokens != payload.input_tokens
+        || proof.output_tokens != payload.output_tokens
+        || proof.timestamp_ms != payload.timestamp_ms
+    {
+        return Err(MeteringVerifyError::Mismatch);
+    }
+    Ok(())
 }
 
 /// Sign `payload`. With an ML-DSA-65 key the receipt is always hybrid
@@ -496,6 +653,75 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn metering_proof_authenticates_every_field() {
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let public = key.public_key().as_ref();
+        let receipt = sign_receipt(&sdk_payload(), &key, None).unwrap();
+        assert!(sign_metering_proof(&key, &receipt, 7, 0).is_err());
+        let different_time = sign_metering_proof(&key, &receipt, 7, 1234).unwrap();
+        assert!(matches!(
+            verify_metering_receipt(public, &different_time, &receipt),
+            Err(MeteringVerifyError::Mismatch)
+        ));
+        let proof = sign_metering_proof(&key, &receipt, 7, sdk_payload().timestamp_ms).unwrap();
+        let mut zero = proof.clone();
+        zero.timestamp_ms = 0;
+        assert!(matches!(
+            verify_metering_proof(public, &zero),
+            Err(MeteringVerifyError::Fields)
+        ));
+        verify_metering_proof(public, &proof).unwrap();
+        verify_metering_receipt(public, &proof, &receipt).unwrap();
+        let mut reordered = receipt.clone();
+        if let JsonValue::Object(fields) = &mut reordered.json {
+            fields.reverse();
+            for (_, value) in fields {
+                if let JsonValue::Object(payload) = value {
+                    payload.reverse();
+                }
+            }
+        }
+        assert_eq!(compute_receipt_hash(&reordered), proof.receipt_hash);
+        let wrong_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        assert!(verify_metering_proof(wrong_key.public_key().as_ref(), &proof).is_err());
+        let other = sign_receipt(
+            &ReceiptPayload {
+                input_tokens: 99,
+                ..sdk_payload()
+            },
+            &key,
+            None,
+        )
+        .unwrap();
+        assert!(verify_metering_receipt(public, &proof, &other).is_err());
+        let edits: &[fn(&mut ConfidentialMeteringProof)] = &[
+            |p| p.input_tokens += 1,
+            |p| p.output_tokens += 1,
+            |p| p.key_epoch += 1,
+            |p| p.timestamp_ms += 1,
+            |p| p.receipt_hash = "00".repeat(32),
+            |p| p.request_id_hash = "ff".repeat(32),
+            |p| p.enclave_binding = "ab".repeat(32),
+            |p| p.enclave_binding = "AB".repeat(32),
+            |p| p.algorithm = "none".into(),
+            |p| p.signature_base64.push(' '),
+        ];
+        for edit in edits {
+            let mut changed = proof.clone();
+            edit(&mut changed);
+            assert!(verify_metering_proof(public, &changed).is_err());
+        }
+        let mut high = proof;
+        let mut sig = decode_base64_strict(&high.signature_base64).unwrap();
+        let reflected = sub(&P256_N, &limbs(&sig[32..]));
+        for (chunk, limb) in sig[32..].chunks_exact_mut(8).zip(reflected) {
+            chunk.copy_from_slice(&limb.to_be_bytes());
+        }
+        high.signature_base64 = base64::engine::general_purpose::STANDARD.encode(sig);
+        assert!(verify_metering_proof(public, &high).is_err());
     }
 
     fn sdk_payload() -> ReceiptPayload {
