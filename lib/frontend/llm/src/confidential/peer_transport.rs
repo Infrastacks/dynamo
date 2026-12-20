@@ -12,6 +12,7 @@ use rustls::{pki_types::ServerName, server::ParsedCertificate};
 use std::{
     future::Future,
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Weak},
     task::{Context, Poll},
@@ -19,12 +20,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, watch},
     time::{self, Sleep},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_util::sync::ReusableBoxFuture;
 
+pub const DEFAULT_MAX_CONCURRENT_PEER_HANDSHAKES: usize = 64;
 pub const DEFAULT_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MIN_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 pub const MAX_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,6 +36,7 @@ pub const MAX_PEER_ID_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PeerTransportConfig {
+    pub max_concurrent_handshakes: usize,
     pub handshake_timeout: Duration,
     pub max_connection_lifetime: Duration,
 }
@@ -40,6 +44,7 @@ pub struct PeerTransportConfig {
 impl Default for PeerTransportConfig {
     fn default() -> Self {
         Self {
+            max_concurrent_handshakes: DEFAULT_MAX_CONCURRENT_PEER_HANDSHAKES,
             handshake_timeout: DEFAULT_PEER_HANDSHAKE_TIMEOUT,
             max_connection_lifetime: Duration::from_secs(300),
         }
@@ -54,6 +59,10 @@ impl PeerTransportConfig {
                     .chars()
                     .any(|c| c.is_whitespace() || c.is_ascii_control()),
             "invalid peer ID"
+        );
+        ensure!(
+            (1..=1024).contains(&self.max_concurrent_handshakes),
+            "invalid peer handshake capacity"
         );
         ensure!(
             (MIN_PEER_HANDSHAKE_TIMEOUT..=MAX_PEER_HANDSHAKE_TIMEOUT)
@@ -80,6 +89,7 @@ pub struct PeerTlsConnector {
 
 #[derive(Clone)]
 pub struct PeerTlsAcceptor {
+    permits: Arc<Semaphore>,
     acceptor: TlsAcceptor,
     registry: Arc<PeerAttestationRegistry>,
     peer_id: String,
@@ -114,6 +124,7 @@ impl ConfidentialState {
         config.validate(&peer_id)?;
         let tls = self.peer_server_tls_config(peer_id.clone(), expected_role)?;
         Ok(PeerTlsAcceptor {
+            permits: Arc::new(Semaphore::new(config.max_concurrent_handshakes)),
             acceptor: Arc::new(tls).into(),
             registry: self.tls_registry(&peer_id)?,
             peer_id,
@@ -123,7 +134,71 @@ impl ConfidentialState {
     }
 }
 
+/// Accept TCP independently of per-connection TLS and attestation failures.
+pub struct PeerTcpListener {
+    listener: TcpListener,
+    acceptor: PeerTlsAcceptor,
+}
+
+impl PeerTcpListener {
+    pub async fn bind(addr: SocketAddr, acceptor: PeerTlsAcceptor) -> Result<Self> {
+        Ok(Self::from_listener(
+            TcpListener::bind(addr).await?,
+            acceptor,
+        ))
+    }
+
+    pub fn from_listener(listener: TcpListener, acceptor: PeerTlsAcceptor) -> Self {
+        Self { listener, acceptor }
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Never use the raw socket for application data. Spawn a separate handshake
+    /// task for each connection and handle rejection inside that task.
+    pub async fn accept_raw(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            let (stream, addr) = self.listener.accept().await?;
+            if stream.set_nodelay(true).is_ok() {
+                return Ok((stream, addr));
+            }
+        }
+    }
+
+    pub async fn handshake(&self, stream: TcpStream) -> Result<AttestedPeerStream<TcpStream>> {
+        self.acceptor.accept(stream).await
+    }
+}
+
+#[derive(Clone)]
+pub struct PeerTcpDialer {
+    connector: PeerTlsConnector,
+}
+
+impl PeerTcpDialer {
+    pub fn new(connector: PeerTlsConnector) -> Self {
+        Self { connector }
+    }
+
+    pub async fn connect(&self, addr: SocketAddr) -> Result<AttestedPeerStream<TcpStream>> {
+        // One deadline covers both the TCP SYN and the TLS handshake.
+        time::timeout(self.connector.handshake_timeout(), async {
+            let stream = TcpStream::connect(addr).await?;
+            stream.set_nodelay(true)?;
+            self.connector.connect(stream).await
+        })
+        .await
+        .map_err(|_| anyhow!("peer TCP connection or TLS handshake timed out"))?
+    }
+}
+
 impl PeerTlsConnector {
+    pub fn handshake_timeout(&self) -> Duration {
+        self.config.handshake_timeout
+    }
+
     pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,
@@ -154,6 +229,11 @@ impl PeerTlsAcceptor {
         stream: S,
     ) -> Result<AttestedPeerStream<S>> {
         self.config.validate(&self.peer_id)?;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("peer handshake capacity exhausted"))?;
         let tls = time::timeout(self.config.handshake_timeout, self.acceptor.accept(stream))
             .await
             .map_err(|_| anyhow!("peer TLS handshake timed out"))?
@@ -431,6 +511,97 @@ mod tests {
         );
         assert!(start.elapsed() >= Duration::from_millis(900));
         denied(c.write_u8(1).await);
+    }
+
+    fn limited_pair() -> (PeerTlsConnector, PeerTlsAcceptor) {
+        for limit in [0, 1025] {
+            assert!(
+                PeerTransportConfig {
+                    max_concurrent_handshakes: limit,
+                    ..Default::default()
+                }
+                .validate("peer")
+                .is_err()
+            );
+        }
+        let client = peer_state();
+        let server = peer_state();
+        admit_source(&server, client.peer_registry().unwrap(), "server", now_ms());
+        admit_source(&client, server.peer_registry().unwrap(), "client", now_ms());
+        let connector = client
+            .peer_tls_connector("server".into(), ROLE, Default::default())
+            .unwrap();
+        let acceptor = server
+            .peer_tls_acceptor(
+                "client".into(),
+                ROLE,
+                PeerTransportConfig {
+                    max_concurrent_handshakes: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (connector, acceptor)
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_and_overload_are_isolated_across_acceptor_clones() {
+        let (connector, acceptor) = limited_pair();
+        let (_idle, first) = duplex(16384);
+        let first = acceptor.accept(first);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let other = acceptor.clone();
+        let (client, second) = duplex(16384);
+        let second = other.accept(second);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        let (_extra, third) = duplex(16384);
+        assert!(matches!(
+            futures::poll!(Box::pin(acceptor.accept(third))),
+            Poll::Ready(Err(_))
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(connector.connect(client), &mut second)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(acceptor.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_handshake_does_not_block_other_clients() {
+        let (connector, acceptor) = limited_pair();
+        let listener = PeerTcpListener::bind("127.0.0.1:0".parse().unwrap(), acceptor)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = || async {
+            let client = TcpStream::connect(addr).await.unwrap();
+            (client, listener.accept_raw().await.unwrap().0)
+        };
+        let (_idle, first) = connect().await;
+        let first = listener.handshake(first);
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let (client, second) = connect().await;
+        let second = listener.handshake(second);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        let (_extra, third) = connect().await;
+        assert!(matches!(
+            futures::poll!(Box::pin(listener.handshake(third))),
+            Poll::Ready(Err(_))
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(connector.connect(client), &mut second)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(futures::poll!(&mut first).is_pending());
     }
 
     #[tokio::test]

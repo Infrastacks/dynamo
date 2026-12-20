@@ -22,8 +22,8 @@ use super::{
     compute_enclave_binding_versioned, compute_report_data_hash, decode_lower_hex_32,
 };
 
-const MAX_PENDING_NONCES: usize = 256;
-const NONCE_TTL: Duration = Duration::from_secs(60);
+pub(super) const MAX_PENDING_NONCES: usize = 256;
+pub(super) const NONCE_TTL: Duration = Duration::from_secs(60);
 const MAX_TLS_CERT_PEM_BYTES: usize = 8 * 1024;
 const MAX_EVIDENCE_BYTES: usize = MAX_EVIDENCE_BASE64_BYTES / 4 * 3;
 const MAX_EVIDENCE_BASE64_BYTES: usize = 128 * 1024;
@@ -31,7 +31,8 @@ pub const MAX_ATTESTED_PEERS: usize = 256;
 pub const DEFAULT_PEER_ATTESTATION_TTL_SECS: u64 = 300;
 pub(super) const PEER_TTL_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PeerRole {
     Prefill,
     Decode,
@@ -544,6 +545,9 @@ impl PeerAttestationRegistry {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         state.purge_nonces(now_ms, now);
+        state
+            .pending
+            .retain(|(id, pending_role, _), _| id != peer_id || *pending_role != role);
         if state.pending.len() >= MAX_PENDING_NONCES {
             return Err(PeerReject::RegistryFull);
         }
@@ -876,6 +880,11 @@ pub(super) mod tests {
         policy.hardware_mode = HardwareMode::BlackwellCc;
         policy.disaggregation_mode = DisaggregationMode::BlackwellTeeIo;
         policy.require_peer_attestation = true;
+        policy.features.cluster_id.clone_from(&options.cluster_id);
+        policy
+            .features
+            .deployment_id
+            .clone_from(&options.deployment_id);
         let identity = EnclaveIdentity::generate_with(&MANIFEST, &IMAGE, options).unwrap();
         ConfidentialState::new(policy, identity, Arc::new(MockAttestationProvider))
     }
@@ -946,7 +955,13 @@ pub(super) mod tests {
     }
 
     pub(in crate::confidential) fn peer_state() -> ConfidentialState {
-        let mut source = state(IdentityOptions::default());
+        scoped_peer_state(IdentityOptions::default())
+    }
+
+    pub(in crate::confidential) fn scoped_peer_state(
+        options: IdentityOptions,
+    ) -> ConfidentialState {
+        let mut source = state(options);
         source.peer_registry = Some(Arc::new(
             PeerAttestationRegistry::new(
                 source.peer_registry().unwrap().policy.clone(),
@@ -1479,8 +1494,13 @@ pub(super) mod tests {
     #[test]
     fn pending_nonces_are_bounded_and_expire_on_either_clock() {
         let (registry, bundle) = fixture(IdentityOptions::default());
-        for _ in 1..MAX_PENDING_NONCES {
-            registry.issue_nonce("p", PeerRole::Decode, 0).unwrap();
+        for i in 1..MAX_PENDING_NONCES {
+            registry
+                .issue_nonce(&format!("peer{i}"), PeerRole::Decode, 0)
+                .unwrap();
+        }
+        for _ in 0..2 {
+            registry.issue_nonce("peer1", PeerRole::Decode, 0).unwrap();
         }
         assert_eq!(
             registry.issue_nonce("p", PeerRole::Decode, 0),

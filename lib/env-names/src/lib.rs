@@ -1153,6 +1153,10 @@ pub mod confidential {
     /// Replay server URL. Defaults to NATS_SERVER, then nats://localhost:4222.
     pub const DYN_CONFIDENTIAL_REPLAY_NATS_URL: &str = "DYN_CONFIDENTIAL_REPLAY_NATS_URL";
 
+    /// Peer admission HMAC-SHA256 key (64 hex characters). Unset disables admission routes.
+    pub const DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY: &str =
+        "DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY";
+
     /// Shared key (64 hex chars, 32 bytes) that verifies the `x-infrastacks-org-sig`
     /// HMAC-SHA256 over `x-infrastacks-org-id`. Unset means no tenant header is trusted.
     pub const DYN_CONFIDENTIAL_TENANT_HMAC_KEY: &str = "DYN_CONFIDENTIAL_TENANT_HMAC_KEY";
@@ -1481,6 +1485,7 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS,
             confidential::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET,
             confidential::DYN_CONFIDENTIAL_REPLAY_NATS_URL,
+            confidential::DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
             confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,
@@ -1554,6 +1559,7 @@ mod tests {
             confidential::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS,
             confidential::DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET,
             confidential::DYN_CONFIDENTIAL_REPLAY_NATS_URL,
+            confidential::DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_TENANT_HMAC_KEY,
             confidential::DYN_CONFIDENTIAL_CLUSTER_ID,
             confidential::DYN_CONFIDENTIAL_DEPLOYMENT_ID,

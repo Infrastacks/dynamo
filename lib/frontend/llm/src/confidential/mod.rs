@@ -26,6 +26,7 @@ pub mod hpke;
 pub mod identity;
 pub mod middleware;
 pub mod padding;
+pub mod peer_admission;
 pub mod peer_attestation;
 pub mod peer_tls;
 pub mod peer_transport;
@@ -67,6 +68,9 @@ pub use identity::{
     compute_report_data_hash,
 };
 pub use middleware::confidential_middleware;
+pub use peer_admission::{
+    PEER_ADMIT_PATH, PEER_CHALLENGE_PATH, PEER_REVOKE_PATH, peer_admission_route_set,
+};
 pub use peer_attestation::{
     FailClosedPeerEvidenceVerifier, PeerAttestationRegistry, PeerEnclavePolicy, PeerEnclaveRecord,
     PeerEvidenceVerifier, PeerReject, PeerRole, SignedHardwareQuoteVerifier, VerifiedPeerEvidence,
@@ -76,9 +80,10 @@ pub use peer_tls::{
     peer_server_tls_config,
 };
 pub use peer_transport::{
-    AttestedPeerStream, DEFAULT_PEER_HANDSHAKE_TIMEOUT, MAX_PEER_CONNECTION_LIFETIME_SECS,
-    MAX_PEER_HANDSHAKE_TIMEOUT, MAX_PEER_ID_LEN, MIN_PEER_HANDSHAKE_TIMEOUT, PeerTlsAcceptor,
-    PeerTlsConnector, PeerTransportConfig,
+    AttestedPeerStream, DEFAULT_MAX_CONCURRENT_PEER_HANDSHAKES, DEFAULT_PEER_HANDSHAKE_TIMEOUT,
+    MAX_PEER_CONNECTION_LIFETIME_SECS, MAX_PEER_HANDSHAKE_TIMEOUT, MAX_PEER_ID_LEN,
+    MIN_PEER_HANDSHAKE_TIMEOUT, PeerTcpDialer, PeerTcpListener, PeerTlsAcceptor, PeerTlsConnector,
+    PeerTransportConfig,
 };
 pub use replay_nats::{NatsKvReplayStore, ensure_replay_bucket};
 
@@ -94,13 +99,14 @@ fn optional_env(name: &str) -> anyhow::Result<Option<String>> {
 
 fn reject_disabled_peer_settings() -> anyhow::Result<()> {
     for name in [
+        env::DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY,
         env::DYN_CONFIDENTIAL_PEER_SNP_VCEK_PUBKEY_HEX,
         env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX,
         env::DYN_CONFIDENTIAL_PEER_ALLOWED_SNP_MEASUREMENTS,
     ] {
         anyhow::ensure!(
             std::env::var_os(name).is_none(),
-            "hardware pins require peer attestation ({name})"
+            "peer settings require peer attestation ({name})"
         );
     }
     Ok(())
@@ -195,7 +201,7 @@ pub fn authenticated_tenant_id<'a>(
 }
 
 /// Parse a tenant HMAC key: exactly 64 hex characters (32 bytes), either case.
-fn parse_tenant_hmac_key(value: &str) -> anyhow::Result<aws_lc_rs::hmac::Key> {
+fn parse_tenant_key_bytes(value: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let lower = Zeroizing::new(value.trim().to_ascii_lowercase());
     let bytes = Zeroizing::new(decode_lower_hex_32(&lower).ok_or_else(|| {
         anyhow::anyhow!(
@@ -203,10 +209,11 @@ fn parse_tenant_hmac_key(value: &str) -> anyhow::Result<aws_lc_rs::hmac::Key> {
             env::DYN_CONFIDENTIAL_TENANT_HMAC_KEY
         )
     })?);
-    Ok(aws_lc_rs::hmac::Key::new(
-        aws_lc_rs::hmac::HMAC_SHA256,
-        &bytes[..],
-    ))
+    Ok(bytes)
+}
+
+fn tenant_key_from_bytes(bytes: &[u8; 32]) -> aws_lc_rs::hmac::Key {
+    aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, bytes)
 }
 
 struct PreviousEpoch {
@@ -266,6 +273,8 @@ impl ResolvesServerCert for RotatingCertResolver {
 /// and the hardware evidence source.
 pub struct ConfidentialState {
     policy: ConfidentialPolicy,
+    peer_admission_hmac_key: Option<Zeroizing<[u8; 32]>>,
+    admission_limits: peer_admission::AdmissionLimits,
     peer_registry: Option<Arc<PeerAttestationRegistry>>,
     ring: Arc<RwLock<EnclaveKeyRing>>,
     // Only rotators contend here. Readers never wait for key generation.
@@ -294,6 +303,10 @@ impl std::fmt::Debug for ConfidentialState {
 }
 
 impl ConfidentialState {
+    pub fn peer_admission_hmac_key(&self) -> Option<&[u8; 32]> {
+        self.peer_admission_hmac_key.as_deref()
+    }
+
     pub fn peer_registry(&self) -> Option<&Arc<PeerAttestationRegistry>> {
         self.peer_registry.as_ref()
     }
@@ -353,6 +366,8 @@ impl ConfidentialState {
             .transpose()?;
         Ok(Self {
             peer_registry,
+            peer_admission_hmac_key: None,
+            admission_limits: Default::default(),
             policy,
             ring: Arc::new(RwLock::new(EnclaveKeyRing {
                 current: Arc::new(identity),
@@ -439,7 +454,7 @@ impl ConfidentialState {
                 if value.trim().is_empty() {
                     None
                 } else {
-                    Some(parse_tenant_hmac_key(&value)?)
+                    Some(parse_tenant_key_bytes(&value)?)
                 }
             }
             Err(_) => None,
@@ -469,7 +484,32 @@ impl ConfidentialState {
             "confidential mode active"
         );
         let mut state = Self::build(policy, identity, provider, verifier)?;
-        state.tenant_hmac_key = tenant_hmac_key;
+        state.tenant_hmac_key = tenant_hmac_key.as_deref().map(tenant_key_from_bytes);
+        let name = env::DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY;
+        state.peer_admission_hmac_key = match std::env::var(name) {
+            Ok(value) => {
+                let mut value = Zeroizing::new(value);
+                value.make_ascii_lowercase();
+                Some(Zeroizing::new(decode_lower_hex_32(&value).ok_or_else(
+                    || anyhow::anyhow!("{name} must be 64 hex characters"),
+                )?))
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => anyhow::bail!("{name} must be 64 hex characters"),
+        };
+        if let Some(peer) = state.peer_admission_hmac_key() {
+            if let Some(tenant) = tenant_hmac_key.as_deref() {
+                anyhow::ensure!(
+                    aws_lc_rs::constant_time::verify_slices_are_equal(peer, tenant).is_err(),
+                    "peer and tenant HMAC keys must be distinct"
+                );
+            }
+            anyhow::ensure!(
+                state.policy.features.deployment_id.is_some()
+                    && state.policy.features.cluster_id.is_some(),
+                "peer admission requires deployment and cluster IDs"
+            );
+        }
         Ok(Some(state))
     }
 
@@ -878,12 +918,21 @@ mod tests {
         use dynamo_runtime::config::environment_names::tcp_response_stream::tls as tcp_tls;
         const CHILD: &str = "TEST_CONFIDENTIAL_STARTUP_CASE";
         if let Ok(case) = std::env::var(CHILD) {
+            if case == "valid_key" {
+                let state = ConfidentialState::from_env(true).unwrap().unwrap();
+                assert_eq!(state.peer_admission_hmac_key(), Some(&[0xab; 32]));
+                assert!(!format!("{state:?}").contains(&"AB".repeat(32)));
+                return;
+            }
             if case == "ttl" {
                 assert!(ConfidentialState::from_env(true).unwrap().is_some());
                 return;
             }
             let expected = match case.as_str() {
-                "peer" => "require peer attestation",
+                "peer" | "disabled" | "no_peer" => "require peer attestation",
+                "same_key" => "must be distinct",
+                "missing_cluster" => "deployment and cluster IDs",
+                "bad_key" => "64 hex characters",
                 "pins" => "peer_hardware_denied",
                 "url" => "DYN_CONFIDENTIAL_REPLAY_NATS_BUCKET",
                 "plaintext" => "tls://",
@@ -902,7 +951,20 @@ mod tests {
             assert!(!format!("{err:#}").contains("secret"));
             return;
         }
-        for case in ["peer", "plaintext", "ca", "url", "ttl", "pins"] {
+        for case in [
+            "disabled",
+            "no_peer",
+            "bad_key",
+            "valid_key",
+            "same_key",
+            "missing_cluster",
+            "peer",
+            "plaintext",
+            "ca",
+            "url",
+            "ttl",
+            "pins",
+        ] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact","confidential::tests::startup_rejects_disabled_peer_settings_and_replay_downgrades"])
                 .env_clear()
@@ -916,6 +978,32 @@ mod tests {
                 .env(tcp_tls::DYN_TCP_TLS_KEY_PATH,"mock")
                 .env(tcp_tls::DYN_TCP_TLS_CA_CERT_PATH,"mock");
             match case {
+                "disabled" | "no_peer" | "bad_key" | "valid_key" | "same_key"
+                | "missing_cluster" => {
+                    child.env(
+                        env::DYN_CONFIDENTIAL_PEER_ADMISSION_HMAC_KEY,
+                        if case == "bad_key" {
+                            "ZZ".repeat(32)
+                        } else {
+                            "AB".repeat(32)
+                        },
+                    );
+                    if case == "disabled" {
+                        child.env(env::DYN_CONFIDENTIAL_MODE, "false");
+                    }
+                    if case == "same_key" {
+                        child.env(env::DYN_CONFIDENTIAL_TENANT_HMAC_KEY, "ab".repeat(32));
+                    }
+                    if case != "missing_cluster" {
+                        child.env(env::DYN_CONFIDENTIAL_CLUSTER_ID, "cls_1");
+                    }
+                    if matches!(
+                        case,
+                        "valid_key" | "bad_key" | "same_key" | "missing_cluster"
+                    ) {
+                        child.env(env::DYN_CONFIDENTIAL_REQUIRE_PEER_ATTESTATION, "true");
+                    }
+                }
                 "peer" => {
                     child.env(env::DYN_CONFIDENTIAL_PEER_NRAS_PUBKEY_HEX, "");
                 }
@@ -992,7 +1080,7 @@ mod tests {
     const TENANT_KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 
     fn tenant_key() -> aws_lc_rs::hmac::Key {
-        parse_tenant_hmac_key(TENANT_KEY_HEX).unwrap()
+        tenant_key_from_bytes(&parse_tenant_key_bytes(TENANT_KEY_HEX).unwrap())
     }
 
     fn sign(tenant: &str) -> String {
@@ -1048,10 +1136,10 @@ mod tests {
 
     #[test]
     fn tenant_hmac_key_must_be_64_hex_characters() {
-        assert!(parse_tenant_hmac_key(TENANT_KEY_HEX).is_ok());
-        assert!(parse_tenant_hmac_key(&TENANT_KEY_HEX.to_ascii_uppercase()).is_ok());
+        assert!(parse_tenant_key_bytes(TENANT_KEY_HEX).is_ok());
+        assert!(parse_tenant_key_bytes(&TENANT_KEY_HEX.to_ascii_uppercase()).is_ok());
         for bad in ["", "07", &"0".repeat(63), &"g".repeat(64), &"0".repeat(65)] {
-            let error = parse_tenant_hmac_key(bad).unwrap_err().to_string();
+            let error = parse_tenant_key_bytes(bad).unwrap_err().to_string();
             assert!(
                 error.contains("DYN_CONFIDENTIAL_TENANT_HMAC_KEY"),
                 "{error}"

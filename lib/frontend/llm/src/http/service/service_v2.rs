@@ -1031,6 +1031,7 @@ pub struct HttpService {
 /// publishing, admin and RL listeners, and two-phase graceful drain.
 #[derive(Clone)]
 pub(crate) struct HostedHttpService {
+    admin: Option<AdminListener>,
     state: Arc<State>,
     router: axum::Router,
     port: u16,
@@ -1081,6 +1082,11 @@ impl HostedHttpService {
         let server =
             HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, None)
                 .await?;
+        let cancel = self.state.cancel_token().child_token();
+        let _guard = cancel.clone().drop_guard();
+        if let Some(admin) = self.admin {
+            spawn_admin_listener(admin.router, admin.addr, server.tls_acceptor(), &cancel)?;
+        }
         server.serve_with_shutdown(shutdown).await
     }
 }
@@ -1090,6 +1096,22 @@ impl HostedHttpService {
 struct AdminListener {
     router: axum::Router,
     addr: SocketAddr,
+}
+
+// Confidential mode forbids general admin routes. Only mount authenticated
+// peer management here, with the same enclave TLS identity as inference.
+fn peer_admin_listener(state: &State, config: &HttpServiceConfig) -> Result<Option<AdminListener>> {
+    let Some(routes) = state
+        .confidential()
+        .cloned()
+        .and_then(crate::confidential::peer_admission_route_set)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AdminListener {
+        router: routes.into_parts().1,
+        addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
+    }))
 }
 
 /// Where this service publishes frontend load.
@@ -1703,6 +1725,7 @@ impl HttpServiceConfigBuilder {
             None => tls,
         };
         Ok(HostedHttpService {
+            admin: peer_admin_listener(&built.state, &config)?,
             state: built.state,
             router: built.router,
             port: config.port,
@@ -1749,7 +1772,7 @@ impl HttpServiceConfigBuilder {
                 addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
             })
         } else {
-            None
+            peer_admin_listener(&built.state, &config)?
         };
 
         let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
