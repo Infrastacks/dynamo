@@ -353,3 +353,37 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires live NATS JetStream server (set DYN_TEST_NATS_SERVER=tls://... or nats://...)"]
+    async fn replicas_reject_shared_nonce() -> anyhow::Result<()> {
+        let server = std::env::var("DYN_TEST_NATS_SERVER")?;
+        let client_a = async_nats::connect(&server)
+            .await
+            .map_err(|error| redacted_connect_error(error.into()))?;
+        let client_b = async_nats::connect(&server)
+            .await
+            .map_err(|error| redacted_connect_error(error.into()))?;
+        let js_a = jetstream::new(client_a);
+        let js_b = jetstream::new(client_b);
+        let bucket_name = format!("replay_{}", uuid::Uuid::new_v4().simple());
+        let bucket_a = ensure_replay_bucket(&js_a, &bucket_name).await?;
+        let bucket_b = ensure_replay_bucket(&js_b, &bucket_name).await?;
+        let first = NatsKvReplayStore::new(bucket_a);
+        let second = NatsKvReplayStore::new(bucket_b);
+        let scope = [1; 32];
+        let now = super::super::middleware::now_ms();
+        let initial = first.reserve_scoped(&scope, "nonce", now).await;
+        let duplicate = second.reserve_scoped(&scope, "nonce", now).await;
+        let distinct = second.reserve_scoped(&scope, "nonce2", now).await;
+        let _ = js_a.delete_key_value(&bucket_name).await;
+        assert_eq!(initial, Ok(()));
+        assert_eq!(duplicate, Err(ReplayError::Duplicate));
+        assert_eq!(distinct, Ok(()));
+        Ok(())
+    }
+}

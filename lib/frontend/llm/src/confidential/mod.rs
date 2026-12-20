@@ -28,6 +28,7 @@ pub mod middleware;
 pub mod padding;
 pub mod peer_attestation;
 pub mod peer_tls;
+pub mod peer_transport;
 pub mod receipts;
 pub mod replay_nats;
 #[cfg(feature = "silex-confidential")]
@@ -73,6 +74,11 @@ pub use peer_attestation::{
 pub use peer_tls::{
     PeerSpkiClientCertVerifier, PeerSpkiServerCertVerifier, peer_client_tls_config,
     peer_server_tls_config,
+};
+pub use peer_transport::{
+    AttestedPeerStream, DEFAULT_PEER_HANDSHAKE_TIMEOUT, MAX_PEER_CONNECTION_LIFETIME_SECS,
+    MAX_PEER_HANDSHAKE_TIMEOUT, MAX_PEER_ID_LEN, MIN_PEER_HANDSHAKE_TIMEOUT, PeerTlsAcceptor,
+    PeerTlsConnector, PeerTransportConfig,
 };
 pub use replay_nats::{NatsKvReplayStore, ensure_replay_bucket};
 

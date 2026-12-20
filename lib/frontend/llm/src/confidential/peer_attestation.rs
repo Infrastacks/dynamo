@@ -70,6 +70,8 @@ pub enum PeerReject {
     InvalidEvidence,
     #[error("peer_invalid_certificate")]
     InvalidCertificate,
+    #[error("peer_role_mismatch")]
+    RoleMismatch,
     #[error("peer_spki_mismatch")]
     SpkiMismatch,
     #[error("peer_invalid_binding")]
@@ -401,10 +403,11 @@ impl PeerEvidenceVerifier for SignedHardwareQuoteVerifier {
     fn check_policy(&self, policy: &PeerEnclavePolicy) -> Result<(), PeerReject> {
         #[cfg(feature = "silex-confidential")]
         {
-            let hardware_allowed = matches!(
-                self.hardware_mode,
-                HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
-            ) && policy.required_hardware_modes.contains(&self.hardware_mode);
+            let hardware_allowed =
+                matches!(
+                    self.hardware_mode,
+                    HardwareMode::SevSnpH100 | HardwareMode::BlackwellCc
+                ) && policy.required_hardware_modes.contains(&self.hardware_mode);
             match super::silex_ffi::check_policy(
                 hardware_allowed,
                 policy.require_blackwell_tee_io,
@@ -459,7 +462,9 @@ impl PeerEvidenceVerifier for SignedHardwareQuoteVerifier {
 
 #[derive(Default)]
 struct RegistryState {
-    peers: HashMap<String, PeerEnclaveRecord>,
+    // A weak reference lets a session detect revoke + re-admit even if
+    // the watch channel coalesces both changes before the next poll.
+    peers: HashMap<String, (PeerEnclaveRecord, Arc<()>)>,
     pending: HashMap<(String, PeerRole, [u8; 32]), (i64, Instant)>,
 }
 
@@ -494,6 +499,7 @@ pub struct PeerAttestationRegistry {
     policy: PeerEnclavePolicy,
     verifier: Arc<dyn PeerEvidenceVerifier>,
     state: RwLock<RegistryState>,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl PeerAttestationRegistry {
@@ -508,7 +514,17 @@ impl PeerAttestationRegistry {
             policy,
             verifier,
             state: RwLock::default(),
+            changes: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn notify_changes(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub fn issue_nonce(
@@ -553,45 +569,60 @@ impl PeerAttestationRegistry {
         let result =
             nonce.and_then(|bytes| self.policy.verify(bundle, &bytes, self.verifier.as_ref()));
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.peers.remove(peer_id);
-        let now = Instant::now();
-        state.purge_nonces(now_ms, now);
-        let issued = state
-            .pending
-            .remove(&(peer_id.into(), role, nonce?))
-            .is_some();
-        let tls_spki_sha256 = result?;
-        if !issued {
-            return Err(PeerReject::NonceMismatch);
-        }
-        let ttl = Duration::from_secs(self.policy.ttl_secs);
-        let expires_at_instant = start + ttl;
-        let expires_at_ms = now_ms
-            .checked_add(ttl.as_millis() as i64)
-            .ok_or(PeerReject::InvalidTtl)?;
-        let record = PeerEnclaveRecord {
-            peer_id: peer_id.into(),
-            role,
-            tls_spki_sha256,
-            expires_at_ms,
-            expires_at_instant,
-        };
-        let peers = &mut state.peers;
-        if record.expired(now_ms, now) {
-            return Err(PeerReject::Expired);
-        }
-        peers.retain(|_, peer| !peer.expired(now_ms, now));
-        if peers
-            .values()
-            .any(|peer| peer.tls_spki_sha256 == tls_spki_sha256)
-        {
-            return Err(PeerReject::SpkiAlreadyPinned);
-        }
-        if peers.len() >= MAX_ATTESTED_PEERS {
-            return Err(PeerReject::RegistryFull);
-        }
-        peers.insert(record.peer_id.clone(), record.clone());
-        Ok(record)
+        let previous = state.peers.remove(peer_id);
+        // Failed refreshes also invalidate the old pin. Keep all early
+        // returns inside this closure so they cannot skip notification.
+        let outcome = (|| {
+            let now = Instant::now();
+            state.purge_nonces(now_ms, now);
+            let issued = state
+                .pending
+                .remove(&(peer_id.into(), role, nonce?))
+                .is_some();
+            let tls_spki_sha256 = result?;
+            if !issued {
+                return Err(PeerReject::NonceMismatch);
+            }
+            let ttl = Duration::from_secs(self.policy.ttl_secs);
+            let expires_at_instant = start + ttl;
+            let expires_at_ms = now_ms
+                .checked_add(ttl.as_millis() as i64)
+                .ok_or(PeerReject::InvalidTtl)?;
+            let record = PeerEnclaveRecord {
+                peer_id: peer_id.into(),
+                role,
+                tls_spki_sha256,
+                expires_at_ms,
+                expires_at_instant,
+            };
+            let peers = &mut state.peers;
+            if record.expired(now_ms, now) {
+                return Err(PeerReject::Expired);
+            }
+            peers.retain(|_, (peer, _)| !peer.expired(now_ms, now));
+            if peers
+                .values()
+                .any(|(peer, _)| peer.tls_spki_sha256 == tls_spki_sha256)
+            {
+                return Err(PeerReject::SpkiAlreadyPinned);
+            }
+            if peers.len() >= MAX_ATTESTED_PEERS {
+                return Err(PeerReject::RegistryFull);
+            }
+            let continuity = previous
+                .filter(|(old, _)| {
+                    !old.expired(now_ms, now)
+                        && old.role == role
+                        && old.tls_spki_sha256 == tls_spki_sha256
+                })
+                .map(|(_, token)| token)
+                .unwrap_or_default();
+            peers.insert(record.peer_id.clone(), (record.clone(), continuity));
+            Ok(record)
+        })();
+        drop(state);
+        self.notify_changes();
+        outcome
     }
 
     /// Compare the pin with the SPKI hash from the authenticated TLS handshake.
@@ -601,8 +632,46 @@ impl PeerAttestationRegistry {
         presented_spki_sha256: &[u8; 32],
         now_ms: i64,
     ) -> Result<PeerRole, PeerReject> {
+        self.verified_peer(peer_id, presented_spki_sha256, now_ms, |peer, _| peer.role)
+    }
+
+    pub fn peer_expires_at_ms(
+        &self,
+        peer_id: &str,
+        expected_spki: &[u8; 32],
+        expected_role: PeerRole,
+        now_ms: i64,
+    ) -> Result<i64, PeerReject> {
+        self.verified_peer(peer_id, expected_spki, now_ms, |peer, _| {
+            (peer.role == expected_role)
+                .then_some(peer.expires_at_ms)
+                .ok_or(PeerReject::RoleMismatch)
+        })?
+    }
+
+    pub(super) fn session_pin(
+        &self,
+        peer_id: &str,
+        pin: &[u8; 32],
+        role: PeerRole,
+        now_ms: i64,
+    ) -> Result<(Instant, std::sync::Weak<()>), PeerReject> {
+        self.verified_peer(peer_id, pin, now_ms, |peer, token| {
+            (peer.role == role)
+                .then(|| (peer.expires_at_instant, Arc::downgrade(token)))
+                .ok_or(PeerReject::RoleMismatch)
+        })?
+    }
+
+    fn verified_peer<T>(
+        &self,
+        peer_id: &str,
+        presented_spki_sha256: &[u8; 32],
+        now_ms: i64,
+        inspect: impl FnOnce(&PeerEnclaveRecord, &Arc<()>) -> T,
+    ) -> Result<T, PeerReject> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let peer = state.peers.get(peer_id).ok_or(PeerReject::UnknownPeer)?;
+        let (peer, token) = state.peers.get(peer_id).ok_or(PeerReject::UnknownPeer)?;
         if peer.expired(now_ms, Instant::now()) {
             // Remove observed expirations so a wall-clock rollback cannot revive them.
             drop(state);
@@ -611,16 +680,21 @@ impl PeerAttestationRegistry {
         }
         verify_slices_are_equal(&peer.tls_spki_sha256, presented_spki_sha256)
             .map_err(|_| PeerReject::SpkiMismatch)?;
-        Ok(peer.role)
+        Ok(inspect(peer, token))
     }
 
     pub fn revoke_peer(&self, peer_id: &str) -> bool {
-        self.state
+        let removed = self
+            .state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .peers
             .remove(peer_id)
-            .is_some()
+            .is_some();
+        if removed {
+            self.notify_changes();
+        }
+        removed
     }
 
     pub fn purge_expired(&self, now_ms: i64) -> usize {
@@ -629,8 +703,13 @@ impl PeerAttestationRegistry {
         let peers = &mut state.peers;
         let before = peers.len();
         let now = Instant::now();
-        peers.retain(|_, peer| !peer.expired(now_ms, now));
-        before - peers.len()
+        peers.retain(|_, (peer, _)| !peer.expired(now_ms, now));
+        let removed = before - peers.len();
+        drop(state);
+        if removed != 0 {
+            self.notify_changes();
+        }
+        removed
     }
 }
 
@@ -854,6 +933,52 @@ pub(super) mod tests {
         let bundle = challenge(&source, &registry, "p", now);
         admit(&registry, "p", &bundle, now).unwrap();
         (Arc::new(registry), source.identity().certified_key())
+    }
+
+    pub(in crate::confidential) fn admit_source(
+        source: &ConfidentialState,
+        registry: &PeerAttestationRegistry,
+        id: &str,
+        now: i64,
+    ) {
+        let bundle = challenge(source, registry, id, now);
+        admit(registry, id, &bundle, now).unwrap();
+    }
+
+    pub(in crate::confidential) fn peer_state() -> ConfidentialState {
+        let mut source = state(IdentityOptions::default());
+        source.peer_registry = Some(Arc::new(
+            PeerAttestationRegistry::new(
+                source.peer_registry().unwrap().policy.clone(),
+                Arc::new(MockPeerEvidenceVerifier),
+            )
+            .unwrap(),
+        ));
+        source
+    }
+
+    #[test]
+    fn registry_changes_include_failed_refresh_and_purge() {
+        let (registry, bundle) = fixture(IdentityOptions::default());
+        let mut changes = registry.subscribe_changes();
+        assert_eq!(*changes.borrow(), 0);
+        let record = admit(&registry, "p", &bundle, 0).unwrap();
+        assert_eq!(*changes.borrow_and_update(), 1);
+        assert_eq!(
+            registry.peer_expires_at_ms("p", &record.tls_spki_sha256, PeerRole::Prefill, 0),
+            Ok(record.expires_at_ms)
+        );
+        assert!(
+            registry
+                .peer_expires_at_ms("p", &record.tls_spki_sha256, PeerRole::Decode, 0)
+                .is_err()
+        );
+        assert!(admit(&registry, "p", &bundle, 0).is_err());
+        assert!(changes.has_changed().unwrap());
+        admit_source(&peer_state(), &registry, "p", 0);
+        changes.borrow_and_update();
+        assert_eq!(registry.purge_expired(record.expires_at_ms), 1);
+        assert!(changes.has_changed().unwrap());
     }
 
     #[test]
@@ -1226,6 +1351,7 @@ pub(super) mod tests {
             .peers
             .get_mut("p")
             .unwrap()
+            .0
             .expires_at_instant = Instant::now();
         assert_eq!(
             registry.verify_peer_spki("p", &pin, 0),
@@ -1246,7 +1372,7 @@ pub(super) mod tests {
                 .write()
                 .unwrap()
                 .peers
-                .insert(other.peer_id.clone(), other);
+                .insert(other.peer_id.clone(), (other, Arc::default()));
         }
         let source = state(IdentityOptions::default());
         let extra = challenge(&source, &registry, "extra", 1);
